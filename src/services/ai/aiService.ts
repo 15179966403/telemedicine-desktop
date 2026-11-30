@@ -29,6 +29,36 @@ function isTauriEnvironment(): boolean {
   )
 }
 
+/** 从 localStorage 读 JSON，读不到或格式不对时返回默认值 */
+function readJson<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key)
+    return raw ? (JSON.parse(raw) as T) : fallback
+  } catch {
+    return fallback
+  }
+}
+
+/** 读旧版本留在 localStorage 里的 AI 配置。桌面端已经不再往这里写，只在升级迁移时读取。 */
+function readLegacyKey(key: string): string {
+  try {
+    return (localStorage.getItem(key) || '').trim()
+  } catch {
+    return ''
+  }
+}
+
+/** 删掉旧版本留在 localStorage 里的 AI 配置（其中有明文 API Key） */
+function removeLegacyLocalConfig(): void {
+  try {
+    localStorage.removeItem(STORAGE_KEYS.API_KEY)
+    localStorage.removeItem(STORAGE_KEYS.BASE_URL)
+    localStorage.removeItem(STORAGE_KEYS.MODEL)
+  } catch {
+    // localStorage 不可用时没有可删的东西
+  }
+}
+
 async function safeInvoke<T>(
   cmd: string,
   args: Record<string, any> = {},
@@ -52,6 +82,8 @@ async function safeInvoke<T>(
 export class AIService {
   private static instance: AIService
   private activeAbortControllers: Map<string, AbortController> = new Map()
+  /** 对话记录没能写进本地数据库、只存在 localStorage 里时为 true（界面上要提示医生） */
+  private persistenceDegraded = false
 
   static getInstance(): AIService {
     if (!AIService.instance) {
@@ -60,161 +92,148 @@ export class AIService {
     return AIService.instance
   }
 
-  /**
-   * 保存 DeepSeek API Key (双轨持久化：localStorage + Tauri 原生 SQLite)
-   */
-  async saveApiKey(apiKey: string): Promise<void> {
-    const trimmed = apiKey.trim()
-    if (typeof window !== 'undefined') {
-      localStorage.setItem(STORAGE_KEYS.API_KEY, trimmed)
-    }
-
-    if (isTauriEnvironment()) {
-      try {
-        await safeInvoke('ai_save_api_key', { apiKey: trimmed, api_key: trimmed })
-      } catch (err) {
-        console.warn('Tauri ai_save_api_key warning (saved to localStorage):', err)
-      }
-    }
+  /** 对话记录是否只保存在 localStorage 里（没有写进本地数据库） */
+  isPersistenceDegraded(): boolean {
+    return this.persistenceDegraded
   }
 
   /**
-   * 保存 AI 配置 (API Key, Base URL, Model)
+   * 保存 AI 配置（API Key、接口地址、模型）。
+   *
+   * 桌面端只存到本地数据库：API Key 由系统按账号加密保存，网页这边不再留明文副本。
+   * 保存失败会抛出错误，不会悄悄改成只存在浏览器里。
+   * 浏览器里直接调试时没有本地数据库，才使用 localStorage。
    */
   async saveAIConfig(config: AIConfigDto): Promise<void> {
-    if (typeof window !== 'undefined') {
-      if (config.apiKey) localStorage.setItem(STORAGE_KEYS.API_KEY, config.apiKey.trim())
-      if (config.baseUrl)
-        localStorage.setItem(
-          STORAGE_KEYS.BASE_URL,
-          config.baseUrl.trim().replace(/\/+$/, '')
-        )
-      if (config.model) localStorage.setItem(STORAGE_KEYS.MODEL, config.model.trim())
+    if (isTauriEnvironment()) {
+      await safeInvoke('ai_save_config', {
+        config: {
+          api_key: config.apiKey?.trim(),
+          base_url: config.baseUrl?.trim(),
+          model: config.model?.trim(),
+        },
+      })
+      removeLegacyLocalConfig()
+      return
     }
 
-    if (isTauriEnvironment()) {
-      try {
-        await safeInvoke('ai_save_config', {
-          config: {
-            api_key: config.apiKey?.trim(),
-            base_url: config.baseUrl?.trim().replace(/\/+$/, ''),
-            model: config.model?.trim(),
-          },
-        })
-      } catch (err) {
-        console.warn('Tauri ai_save_config warning (saved to localStorage):', err)
-      }
+    if (config.apiKey) localStorage.setItem(STORAGE_KEYS.API_KEY, config.apiKey.trim())
+    if (config.baseUrl) {
+      localStorage.setItem(STORAGE_KEYS.BASE_URL, config.baseUrl.trim().replace(/\/+$/, ''))
     }
+    if (config.model) localStorage.setItem(STORAGE_KEYS.MODEL, config.model.trim())
   }
 
   /**
-   * 获取当前 AI 配置状态
+   * 当前配置状态。桌面端以本地数据库为准。
    */
   async getAIConfig(): Promise<AIConfigStatusDto> {
-    const localKey =
-      typeof window !== 'undefined'
-        ? localStorage.getItem(STORAGE_KEYS.API_KEY)
-        : null
-    const localBaseUrl =
-      (typeof window !== 'undefined'
-        ? localStorage.getItem(STORAGE_KEYS.BASE_URL)
-        : null) || DEFAULT_BASE_URL
-    const localModel =
-      (typeof window !== 'undefined'
-        ? localStorage.getItem(STORAGE_KEYS.MODEL)
-        : null) || DEFAULT_MODEL
-
     if (isTauriEnvironment()) {
+      await this.migrateLegacyLocalConfig()
       try {
-        const remote = await safeInvoke<AIConfigStatusDto>('ai_get_config', {}, 2000)
+        return await safeInvoke<AIConfigStatusDto>('ai_get_config', {}, 2000)
+      } catch (err) {
+        console.warn('Failed to read AI config:', err)
+        // 读不到就按“未配置”处理，不能假装已经配置好
         return {
-          has_configured:
-            remote.has_configured || Boolean(localKey && localKey.trim()),
-          base_url: remote.base_url || localBaseUrl,
-          model: remote.model || localModel,
+          has_configured: false,
+          base_url: DEFAULT_BASE_URL,
+          model: DEFAULT_MODEL,
         }
-      } catch {
-        // Fallback to local
       }
     }
 
     return {
-      has_configured: Boolean(localKey && localKey.trim()),
-      base_url: localBaseUrl,
-      model: localModel,
+      has_configured: Boolean(readLegacyKey(STORAGE_KEYS.API_KEY)),
+      base_url: readLegacyKey(STORAGE_KEYS.BASE_URL) || DEFAULT_BASE_URL,
+      model: readLegacyKey(STORAGE_KEYS.MODEL) || DEFAULT_MODEL,
+      key_protection: 'browser_storage',
     }
   }
 
   /**
-   * 检查本地是否已配置 API Key
+   * 是否已经配置 API Key
    */
   async getApiKeyStatus(): Promise<boolean> {
-    const localKey =
-      typeof window !== 'undefined'
-        ? localStorage.getItem(STORAGE_KEYS.API_KEY)
-        : null
-    if (localKey && localKey.trim().length > 0) {
-      return true
-    }
-
     if (isTauriEnvironment()) {
-      try {
-        return await safeInvoke<boolean>('ai_get_api_key_status', {}, 2000)
-      } catch {
-        return false
-      }
+      return (await this.getAIConfig()).has_configured
     }
-
-    return false
+    return Boolean(readLegacyKey(STORAGE_KEYS.API_KEY))
   }
 
   /**
-   * 测试 DeepSeek 接口连通性
+   * 清除已保存的 API Key（换电脑、换账号或不再使用时）
+   */
+  async clearApiKey(): Promise<void> {
+    if (isTauriEnvironment()) {
+      await safeInvoke('ai_clear_api_key')
+    }
+    removeLegacyLocalConfig()
+  }
+
+  /**
+   * 旧版本把 API Key 明文存在 localStorage 里。
+   * 桌面端第一次运行时把它搬进本地数据库（由系统加密保存），然后删掉明文；
+   * 数据库里已经有 Key 时不覆盖，只删除明文。
+   */
+  private async migrateLegacyLocalConfig(): Promise<void> {
+    const legacyKey = readLegacyKey(STORAGE_KEYS.API_KEY)
+    const legacyBaseUrl = readLegacyKey(STORAGE_KEYS.BASE_URL)
+    const legacyModel = readLegacyKey(STORAGE_KEYS.MODEL)
+    if (!legacyKey && !legacyBaseUrl && !legacyModel) return
+
+    try {
+      if (legacyKey) {
+        const current = await safeInvoke<AIConfigStatusDto>('ai_get_config', {}, 2000)
+        if (!current.has_configured) {
+          await safeInvoke('ai_save_config', {
+            config: {
+              api_key: legacyKey,
+              base_url: legacyBaseUrl || undefined,
+              model: legacyModel || undefined,
+            },
+          })
+        }
+      }
+      removeLegacyLocalConfig()
+    } catch (err) {
+      // 搬不过去就先留着，下次再试；总比把医生已经配好的 Key 弄丢好
+      console.warn('Failed to migrate legacy AI config from localStorage:', err)
+    }
+  }
+
+  /**
+   * 测试接口连通性。桌面端由 Rust 端发起请求；没输入 Key 时使用已保存的那个。
    */
   async testConnection(config: AIConfigDto): Promise<string> {
-    const effectiveKey =
-      config.apiKey?.trim() ||
-      (typeof window !== 'undefined'
-        ? localStorage.getItem(STORAGE_KEYS.API_KEY) || ''
-        : '')
+    if (isTauriEnvironment()) {
+      return safeInvoke<string>(
+        'ai_test_connection',
+        {
+          config: {
+            api_key: config.apiKey?.trim() || undefined,
+            base_url: config.baseUrl?.trim(),
+            model: config.model?.trim(),
+          },
+        },
+        20000
+      )
+    }
+
+    // 浏览器里直接调试：由页面直接请求接口
+    const effectiveKey = config.apiKey?.trim() || readLegacyKey(STORAGE_KEYS.API_KEY)
     const effectiveBaseUrl = (
       config.baseUrl?.trim() ||
-      (typeof window !== 'undefined'
-        ? localStorage.getItem(STORAGE_KEYS.BASE_URL)
-        : '') ||
+      readLegacyKey(STORAGE_KEYS.BASE_URL) ||
       DEFAULT_BASE_URL
     ).replace(/\/+$/, '')
     const effectiveModel =
-      config.model?.trim() ||
-      (typeof window !== 'undefined'
-        ? localStorage.getItem(STORAGE_KEYS.MODEL)
-        : '') ||
-      DEFAULT_MODEL
+      config.model?.trim() || readLegacyKey(STORAGE_KEYS.MODEL) || DEFAULT_MODEL
 
     if (!effectiveKey) {
-      throw new Error('请先输入有效的 DeepSeek API Key 再进行测试')
+      throw new Error('请先输入有效的 API Key 再进行测试')
     }
 
-    // 若在原生 Tauri 环境，优先通过 Rust Native 端测试
-    if (isTauriEnvironment()) {
-      try {
-        return await safeInvoke<string>(
-          'ai_test_connection',
-          {
-            config: {
-              api_key: effectiveKey,
-              base_url: effectiveBaseUrl,
-              model: effectiveModel,
-            },
-          },
-          12000
-        )
-      } catch (err: any) {
-        console.warn('Native test connection failed, falling back to direct fetch:', err)
-      }
-    }
-
-    // 浏览器 / Web 降级测试通道
     const endpoint = `${effectiveBaseUrl}/chat/completions`
     const controller = new AbortController()
     const timeoutId = setTimeout(() => controller.abort(), 10000)
@@ -240,15 +259,15 @@ export class AIService {
       if (!response.ok) {
         const errorText = await response.text().catch(() => '')
         throw new Error(
-          `DeepSeek 接口验证失败 (HTTP ${response.status}): ${errorText || response.statusText}`
+          `接口验证失败 (HTTP ${response.status}): ${errorText || response.statusText}`
         )
       }
 
-      return `连接成功！DeepSeek 接口响应正常 (HTTP 200)，模型 [${effectiveModel}] 验证通过。`
+      return `连接成功！接口响应正常 (HTTP 200)，模型 [${effectiveModel}] 验证通过。`
     } catch (err: any) {
       clearTimeout(timeoutId)
       if (err.name === 'AbortError') {
-        throw new Error('连接请求超时 (超过 10 秒)，请检查网络连接或 Base URL 是否可达')
+        throw new Error('连接请求超时 (超过 10 秒)，请检查网络连接或接口地址是否可达')
       }
       throw err
     }
@@ -265,15 +284,22 @@ export class AIService {
 
     if (isTauriEnvironment()) {
       try {
-        return await safeInvoke<AiSession>('ai_get_or_create_session', {
+        const session = await safeInvoke<AiSession>('ai_get_or_create_session', {
           patientId: pIdStr,
           patient_id: pIdStr,
           defaultTitle,
           default_title: defaultTitle,
         })
+        this.persistenceDegraded = false
+        await this.importLegacyLocalHistory(pIdStr, session)
+        return session
       } catch (err) {
         console.warn('Failed to invoke ai_get_or_create_session, using local cache:', err)
+        this.persistenceDegraded = true
       }
+    } else {
+      // 浏览器里没有本地数据库，只能用 localStorage
+      this.persistenceDegraded = true
     }
 
     // Web 缓存降级模式
@@ -300,18 +326,54 @@ export class AIService {
   }
 
   /**
+   * 把降级期间存在 localStorage 里的旧对话搬进数据库。
+   *
+   * 本地数据库里的会话创建曾经一直失败（会话表有一个指向空表的外键），对话只存在 localStorage 里。
+   * 第一次拿到这位客户的数据库会话时，把旧对话搬进去，避免升级后看不到以前的记录。
+   * 全部搬完才把缓存指向新的会话；中途失败则保持原样，下次打开这位客户时再试。
+   */
+  private async importLegacyLocalHistory(patientId: string, session: AiSession): Promise<void> {
+    const sessionKey = `${STORAGE_KEYS.SESSIONS}_${patientId}`
+    const legacySession = readJson<AiSession | null>(sessionKey, null)
+    if (!legacySession?.id || legacySession.id === session.id) return
+
+    const messagesKey = `${STORAGE_KEYS.MESSAGES}_${legacySession.id}`
+    const legacyMessages = readJson<AiMessage[]>(messagesKey, [])
+    for (const message of legacyMessages) {
+      try {
+        await safeInvoke('ai_save_message', { message: { ...message, session_id: session.id } })
+      } catch (err) {
+        // 上次搬迁中断时这条可能已经存过，重复导入会报唯一约束错误，按已搬迁处理
+        if (String(err).includes('UNIQUE constraint failed')) continue
+        console.warn(`Failed to import legacy message ${message.id} into SQLite:`, err)
+        return
+      }
+    }
+
+    try {
+      localStorage.setItem(sessionKey, JSON.stringify({ ...legacySession, id: session.id }))
+      localStorage.removeItem(messagesKey)
+    } catch (err) {
+      console.warn('Failed to update legacy AI session cache:', err)
+    }
+  }
+
+  /**
    * 获取活跃未归档的消息
    */
   async getActiveMessages(sessionId: string): Promise<AiMessage[]> {
     if (isTauriEnvironment()) {
       try {
-        return await safeInvoke<AiMessage[]>('ai_get_active_messages', {
+        const messages = await safeInvoke<AiMessage[]>('ai_get_active_messages', {
           sessionId,
           session_id: sessionId,
           limit: 60,
         })
+        this.persistenceDegraded = false
+        return messages
       } catch (err) {
         console.warn('Failed to get active messages via IPC:', err)
+        this.persistenceDegraded = true
       }
     }
 
@@ -367,8 +429,10 @@ export class AIService {
     if (isTauriEnvironment()) {
       try {
         await safeInvoke('ai_save_message', { message })
+        this.persistenceDegraded = false
       } catch (err) {
         console.warn('Failed to save message via IPC:', err)
+        this.persistenceDegraded = true
       }
     }
 
@@ -469,13 +533,21 @@ export class AIService {
         }
       } catch (err: any) {
         if (unlisten) unlisten()
-        console.warn('Tauri native stream chat failed, switching to web fetch:', err)
+        // 桌面端只走原生通道：API Key 由系统加密保存，网页这边拿不到明文，不能再退回浏览器直连
+        const reason = err instanceof Error ? err.message : String(err)
+        console.warn('Tauri native stream chat failed:', reason)
+        onChunk({
+          request_id: params.requestId,
+          done: true,
+          error: reason,
+        })
+        return () => {}
       }
     }
 
-    // 浏览器 Web 降级模式 (直连 DeepSeek)
+    // 浏览器里直接调试：由页面直接请求接口
     const config = await this.getAIConfig()
-    const apiKey = localStorage.getItem(STORAGE_KEYS.API_KEY)
+    const apiKey = readLegacyKey(STORAGE_KEYS.API_KEY)
     if (!apiKey) {
       onChunk({
         request_id: params.requestId,

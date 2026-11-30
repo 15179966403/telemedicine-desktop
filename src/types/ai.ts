@@ -64,6 +64,8 @@ export interface PendingToolConfirmation {
   parameters: Record<string, any>
   title: string
   description: string
+  /** 这次操作将作用于哪位客户，显示在确认卡片上供医生核对 */
+  customerName?: string
   diffPreview?: {
     before?: string
     after?: string
@@ -104,4 +106,6 @@ export interface AIConfigStatusDto {
   has_configured: boolean
   base_url: string
   model: string
+  /** API Key 在本机的保护方式。读不到配置时没有这个字段。 */
+  key_protection?: 'windows_dpapi' | 'obfuscated' | 'browser_storage'
 }

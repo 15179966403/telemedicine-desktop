@@ -1,12 +1,17 @@
-// 体检报告智能解读套件 (ReportAnalysisDrawer)
+// 客户的体检报告列表（原先带“一键 AI 深度解读”入口）
+//
+// AI 暂时读不到体检报告里的文字内容（报告是图片或 PDF，工具只能查到报告列表），
+// 所以“体检报告解读”入口和 AI 解读按钮已经下线，避免模型在没有报告内容的情况下编造指标。
+// 接入报告文字内容（OCR 文本或支持图片输入的模型）之后，再在这里恢复入口。
+// 问题记录见 .antigravity/AI_AGENT_ISSUES_AND_IMPROVEMENTS.md 的 AI-02。
 import React, { useState, useEffect } from 'react'
-import { Drawer, List, Button, Tag, Space, Typography, Empty, Spin } from 'antd'
-import { FilePdfOutlined, ThunderboltOutlined, ReloadOutlined } from '@ant-design/icons'
+import { Drawer, List, Tag, Space, Typography, Empty, Spin, Button } from 'antd'
+import { FilePdfOutlined, ReloadOutlined } from '@ant-design/icons'
 import { patientService } from '@/services/patientService'
 import { useAIAgentStore } from '@/stores/aiAgentStore'
 import type { MedicalReport } from '@/types'
 
-const { Text, Paragraph } = Typography
+const { Text } = Typography
 
 interface ReportAnalysisDrawerProps {
   visible: boolean
@@ -17,7 +22,7 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
   visible,
   onClose,
 }) => {
-  const { currentPatient, sendMessage } = useAIAgentStore()
+  const { currentPatient } = useAIAgentStore()
   const [reports, setReports] = useState<MedicalReport[]>([])
   const [loading, setLoading] = useState(false)
 
@@ -40,23 +45,12 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
     }
   }, [visible, currentPatient])
 
-  const handleTriggerAnalysis = (report: MedicalReport) => {
-    const prompt = `请帮我全面深入解读客户 ${currentPatient?.name} 的体检报告「${report.title}」（体检日期: ${report.reportDate || '近期'}，机构: ${report.institution || '未注明'}）。
-请执行以下医学分析：
-1. 梳理并提取所有阳性指标与异常参考值；
-2. 针对高血压、血脂、血糖等代谢指标进行危险度分层评估；
-3. 输出初步的生活方式干预、复查时限及用药建议。`
-
-    onClose()
-    sendMessage(prompt)
-  }
-
   return (
     <Drawer
       title={
         <Space>
           <FilePdfOutlined style={{ color: '#ff4d4f' }} />
-          <span>体检报告智能解读套件 - {currentPatient?.name || '客户'}</span>
+          <span>体检报告列表 - {currentPatient?.name || '客户'}</span>
         </Space>
       }
       placement="right"
@@ -69,15 +63,9 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
         </Button>
       }
     >
-      <div style={{ marginBottom: 16 }}>
-        <Paragraph type="secondary" style={{ fontSize: 13 }}>
-          点击下方报告的“一键 AI 深度解读”，Agent 将自动读取报告文本并结合客户过往慢病画像完成结构化异常指标萃取与风险评估。
-        </Paragraph>
-      </div>
-
       {loading ? (
         <div style={{ textAlign: 'center', padding: 40 }}>
-          <Spin tip="正在检索本地与云端体检报告..." />
+          <Spin tip="正在检索体检报告..." />
         </div>
       ) : reports.length === 0 ? (
         <Empty description="该客户暂未关联体检报告" />
@@ -85,9 +73,9 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
         <List
           itemLayout="vertical"
           dataSource={reports}
-          renderItem={(item) => (
+          renderItem={(item, index) => (
             <List.Item
-              key={item.id}
+              key={item.reportId ?? item.id ?? index}
               style={{
                 background: '#fafafa',
                 borderRadius: 8,
@@ -95,31 +83,21 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
                 marginBottom: 12,
                 border: '1px solid #f0f0f0',
               }}
-              actions={[
-                <Button
-                  type="primary"
-                  size="small"
-                  icon={<ThunderboltOutlined />}
-                  onClick={() => handleTriggerAnalysis(item)}
-                >
-                  一键 AI 深度解读
-                </Button>,
-              ]}
             >
               <List.Item.Meta
                 avatar={<FilePdfOutlined style={{ fontSize: 28, color: '#ff4d4f' }} />}
-                title={<Text strong>{item.title}</Text>}
+                title={<Text strong>{item.reportName || item.alias || '体检报告'}</Text>}
                 description={
                   <Space direction="vertical" size={2}>
                     <Text type="secondary" style={{ fontSize: 12 }}>
-                      机构：{item.institution || '未知体检机构'}
+                      机构：{item.medicalOrg || '未知体检机构'}
                     </Text>
                     <Text type="secondary" style={{ fontSize: 12 }}>
-                      日期：{item.reportDate || '未知日期'}
+                      日期：{item.reportTime || item.uploadTime || '未知日期'}
                     </Text>
-                    <div>
-                      <Tag color="blue">{item.status === 'completed' ? '已归档' : '正常'}</Tag>
-                    </div>
+                    <Tag color="blue">
+                      {Array.isArray(item.fileUrls) ? `${item.fileUrls.length} 个附件` : '无附件'}
+                    </Tag>
                   </Space>
                 }
               />

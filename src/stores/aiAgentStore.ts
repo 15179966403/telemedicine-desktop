@@ -25,6 +25,8 @@ interface AIAgentState {
   isApiKeyConfigured: boolean
   toolAudits: AiToolAuditRecord[]
   loadingHistory: boolean
+  /** 对话记录只存在 localStorage 里、没有写进本地数据库（界面上会提示） */
+  persistenceDegraded: boolean
 
   // Actions
   checkApiKeyStatus: () => Promise<boolean>
@@ -48,6 +50,7 @@ export const useAIAgentStore = create<AIAgentState>((set, get) => ({
   isApiKeyConfigured: false,
   toolAudits: [],
   loadingHistory: false,
+  persistenceDegraded: false,
 
     checkApiKeyStatus: async () => {
       const configured = await aiService.getApiKeyStatus()
@@ -66,6 +69,12 @@ export const useAIAgentStore = create<AIAgentState>((set, get) => ({
     },
 
     setCurrentPatient: async (patient: Patient) => {
+      const state = get()
+      // 重复点击当前客户不做任何事，否则会中止正在进行的回答
+      if (state.currentSession && String(state.currentPatient?.id) === String(patient.id)) return
+      // 切换客户前先停止上一位客户的回答，避免回答写到新客户名下
+      if (state.isGenerating) await get().abortGeneration()
+
       set({ loadingHistory: true, currentPatient: patient })
       try {
         const session = await aiService.getOrCreateSession(
@@ -80,6 +89,7 @@ export const useAIAgentStore = create<AIAgentState>((set, get) => ({
           activeMessages: messages,
           toolAudits: audits,
           loadingHistory: false,
+          persistenceDegraded: aiService.isPersistenceDegraded(),
         })
       } catch (err) {
         console.warn('Failed to set current patient for AI session, using fallback:', err)
@@ -96,16 +106,25 @@ export const useAIAgentStore = create<AIAgentState>((set, get) => ({
           activeMessages: [],
           toolAudits: [],
           loadingHistory: false,
+          persistenceDegraded: true,
         })
       }
     },
 
     abortGeneration: async () => {
-      const { activeRequestId } = get()
+      const { activeRequestId, pendingConfirmations } = get()
       if (activeRequestId) {
         await aiService.abortStreamChat(activeRequestId)
-        set({ isGenerating: false, activeRequestId: null })
       }
+      // 等待医生确认的操作一并取消，否则智能体循环会一直停在那里
+      pendingConfirmations.forEach((item) => item.resolve(false))
+      set({
+        isGenerating: false,
+        activeRequestId: null,
+        pendingConfirmations: [],
+        streamingContent: '',
+        streamingReasoning: '',
+      })
     },
 
     resolveConfirmation: (confirmationId: string, allowed: boolean) => {
@@ -136,11 +155,30 @@ export const useAIAgentStore = create<AIAgentState>((set, get) => ({
       const text = prompt.trim()
       if (!text || isGenerating) return
 
-      // 1. 自动确保 Session 存在，绝不因未初始化而阻断发送
+      // 没有选定客户就不发起对话：工具全都依赖当前客户，没有客户就没有可查的数据
+      if (!currentPatient) {
+        set((state) => ({
+          activeMessages: [
+            ...state.activeMessages,
+            {
+              id: `msg_hint_${Date.now()}`,
+              session_id: '',
+              role: 'assistant',
+              content: '请先在左侧选择一位客户，再开始对话。',
+              is_archived: 0,
+              tokens_estimate: 0,
+              created_at: new Date().toISOString(),
+            },
+          ],
+        }))
+        return
+      }
+
+      // 1. 会话还没加载时先创建
       let session = currentSession
       if (!session) {
-        const pId = currentPatient?.id || 'demo_101'
-        const pName = currentPatient?.name || '张建国 (示范客户)'
+        const pId = currentPatient.id
+        const pName = currentPatient.name
         try {
           session = await aiService.getOrCreateSession(
             pId,
@@ -156,7 +194,17 @@ export const useAIAgentStore = create<AIAgentState>((set, get) => ({
             updated_at: new Date().toISOString(),
           }
         }
-        set({ currentSession: session })
+        set({ currentSession: session, persistenceDegraded: aiService.isPersistenceDegraded() })
+      }
+
+      // 这次对话绑定的客户：生成期间即使界面上的客户变了，工具也只作用于这位客户
+      const patientAtSend = currentPatient
+      // 界面上显示的还是不是这次对话的会话。切换客户后就不再是了，不能再往界面写
+      const isStillShown = () => get().currentSession?.id === session.id
+      // 这次生成是否还在进行。被中止之后就不再是了，循环必须停下来
+      const isGenerationActive = () => {
+        const { isGenerating: generating, activeRequestId } = get()
+        return generating && !!activeRequestId && activeRequestId.startsWith(requestId)
       }
 
       const userMsgId = `msg_user_${Date.now()}`
@@ -295,11 +343,12 @@ export const useAIAgentStore = create<AIAgentState>((set, get) => ({
 
                 if (chunk.delta_content) {
                   content += chunk.delta_content
-                  set({ streamingContent: content })
+                  // 已经切到下一轮或被中止时，不再更新界面上的生成中气泡
+                  if (get().activeRequestId === reqId) set({ streamingContent: content })
                 }
                 if (chunk.delta_reasoning) {
                   reasoning += chunk.delta_reasoning
-                  set({ streamingReasoning: reasoning })
+                  if (get().activeRequestId === reqId) set({ streamingReasoning: reasoning })
                 }
                 if (chunk.tool_calls && Array.isArray(chunk.tool_calls)) {
                   for (const tc of chunk.tool_calls) {
@@ -340,10 +389,10 @@ export const useAIAgentStore = create<AIAgentState>((set, get) => ({
 
       try {
         while (turn < MAX_TURNS) {
-          if (!get().isGenerating) break
+          if (!isGenerationActive()) break
 
           const modelMessages = contextCompressor.buildModelMessages(
-            currentPatient,
+            patientAtSend,
             session.rolling_summary,
             currentActiveMessages
           )
@@ -372,13 +421,16 @@ export const useAIAgentStore = create<AIAgentState>((set, get) => ({
               created_at: new Date().toISOString(),
             }
             currentActiveMessages = [...currentActiveMessages, errMsg]
-            set({
-              activeMessages: currentActiveMessages,
-              isGenerating: false,
-              activeRequestId: null,
-              streamingContent: '',
-              streamingReasoning: '',
-            })
+            if (isStillShown()) {
+              set({
+                activeMessages: currentActiveMessages,
+                isGenerating: false,
+                activeRequestId: null,
+                streamingContent: '',
+                streamingReasoning: '',
+                persistenceDegraded: aiService.isPersistenceDegraded(),
+              })
+            }
             if (idempotencyKey) {
               await idempotencyService.fail(idempotencyKey, error)
             }
@@ -410,33 +462,26 @@ export const useAIAgentStore = create<AIAgentState>((set, get) => ({
             }
             await aiService.saveMessage(assistantMsgWithTool)
             currentActiveMessages = [...currentActiveMessages, assistantMsgWithTool]
-            set({
-              activeMessages: currentActiveMessages,
-              streamingContent: '',
-              streamingReasoning: '',
-            })
+            if (isStillShown()) {
+              set({
+                activeMessages: currentActiveMessages,
+                streamingContent: '',
+                streamingReasoning: '',
+              })
+            }
 
             // 依次执行每个工具并记录其返回结果
             for (const call of formattedCalls) {
+              // 这次生成被中止或医生已切到别的客户：不再执行后面的工具
+              if (!isGenerationActive() || !isStillShown()) break
+
               const toolOutput = await toolSandbox.executeToolCall(
                 session.id,
                 call.id,
                 call.function.name,
                 call.function.arguments,
-                get().currentPatient
+                patientAtSend
               )
-
-              // 若工具更新了客户标签，同步更新 store 中的客户档案
-              if (call.function.name === 'update_patient_tags') {
-                try {
-                  const parsed = JSON.parse(call.function.arguments || '{}')
-                  const newTags = parsed.tags || parsed.tagList
-                  const cur = get().currentPatient
-                  if (cur && Array.isArray(newTags)) {
-                    set({ currentPatient: { ...cur, tags: newTags } })
-                  }
-                } catch {}
-              }
 
               const toolResultMsg: AiMessage = {
                 id: `msg_tool_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -452,8 +497,10 @@ export const useAIAgentStore = create<AIAgentState>((set, get) => ({
               currentActiveMessages = [...currentActiveMessages, toolResultMsg]
             }
 
-            set({ activeMessages: currentActiveMessages })
-            get().refreshToolAudits()
+            if (isStillShown()) {
+              set({ activeMessages: currentActiveMessages })
+              get().refreshToolAudits()
+            }
 
             // 进入下一轮 (Turn 2)，让 DeepSeek 解读工具结果并输出专业结论
             turn++
@@ -479,13 +526,16 @@ export const useAIAgentStore = create<AIAgentState>((set, get) => ({
             await idempotencyService.complete(idempotencyKey, fullContent)
           }
 
-          set({
-            activeMessages: currentActiveMessages,
-            isGenerating: false,
-            activeRequestId: null,
-            streamingContent: '',
-            streamingReasoning: '',
-          })
+          if (isStillShown()) {
+            set({
+              activeMessages: currentActiveMessages,
+              isGenerating: false,
+              activeRequestId: null,
+              streamingContent: '',
+              streamingReasoning: '',
+              persistenceDegraded: aiService.isPersistenceDegraded(),
+            })
+          }
 
           // 检查超长会话滚动压缩
           if (contextCompressor.shouldCompress(currentActiveMessages)) {
@@ -516,13 +566,16 @@ export const useAIAgentStore = create<AIAgentState>((set, get) => ({
           tokens_estimate: 0,
           created_at: new Date().toISOString(),
         }
-        set((state) => ({
-          activeMessages: [...state.activeMessages, failMessage],
-          isGenerating: false,
-          activeRequestId: null,
-          streamingContent: '',
-          streamingReasoning: '',
-        }))
+        if (isStillShown()) {
+          set((state) => ({
+            activeMessages: [...state.activeMessages, failMessage],
+            isGenerating: false,
+            activeRequestId: null,
+            streamingContent: '',
+            streamingReasoning: '',
+            persistenceDegraded: aiService.isPersistenceDegraded(),
+          }))
+        }
       }
     },
 }))

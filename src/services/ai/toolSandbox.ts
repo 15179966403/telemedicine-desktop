@@ -3,7 +3,7 @@ import { AGENT_TOOLS } from './toolRegistry'
 import { aiService } from './aiService'
 import { patientService } from '@/services/patientService'
 import { reportFileService } from '@/services/reportFileService'
-import type { PendingToolConfirmation } from '@/types'
+import type { MedicalReport, PendingToolConfirmation } from '@/types'
 
 type ConfirmationHandler = (confirmation: PendingToolConfirmation) => Promise<boolean>
 
@@ -63,19 +63,19 @@ export class ToolSandbox {
       }
 
       const confirmationId = `conf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+      // 确认卡片上要显示这次操作作用于哪位客户，医生才能核对
+      const customerName =
+        fallbackPatient?.name ||
+        parsedArgs.patientInfo?.name ||
+        parsedArgs.customerName ||
+        parsedArgs.name ||
+        ''
       let title = ''
       let description = ''
-      let diffPreview = undefined
 
       if (toolName === 'download_medical_report') {
         title = 'AI 请求下载体检报告'
-        description = `Agent 请求从云端下载客户的体检报告「${parsedArgs.reportName || parsedArgs.reportId}」到本地。此操作将产生网络流量。`
-      } else if (toolName === 'update_patient_tags') {
-        title = 'AI 请求修改客户慢病/健康标签'
-        description = `Agent 请求将客户标签更新为：[${(parsedArgs.tags || []).join(', ')}]。理由：${parsedArgs.reason || '无'}`
-        diffPreview = {
-          after: (parsedArgs.tags || []).join(', '),
-        }
+        description = `AI 请求把客户「${customerName || '未识别'}」的体检报告「${parsedArgs.reportName || parsedArgs.reportId}」下载到本地。此操作会产生网络流量。`
       } else {
         title = `AI 请求执行 ${toolName}`
         description = `参数: ${JSON.stringify(parsedArgs)}`
@@ -93,7 +93,7 @@ export class ToolSandbox {
             parameters: parsedArgs,
             title,
             description,
-            diffPreview,
+            customerName: customerName || undefined,
             resolve,
           })
         })
@@ -191,7 +191,7 @@ export class ToolSandbox {
 
     switch (toolName) {
       case 'get_patient_profile': {
-        if (realCustomerId && !String(realCustomerId).startsWith('demo_')) {
+        if (realCustomerId && String(realCustomerId).trim() !== '') {
           try {
             const detail = await patientService.getPatientDetail(realCustomerId)
             if (detail && detail.name) {
@@ -203,7 +203,7 @@ export class ToolSandbox {
           } catch {}
         }
 
-        // 降级回退到传入的档案对象或当前选中的客户档案
+        // 后台查询失败时，退回当前选中的客户档案。档案里没有的字段留空，不编造
         const p = fallbackPatient || profile
         if (p && p.name) {
           return {
@@ -216,10 +216,11 @@ export class ToolSandbox {
               gender: p.gender,
               phone: p.phone,
               tags: p.tags || [],
-              vipName: p.vipName || '标准VIP',
-              companyName: p.companyName || '健康管理客户',
-              ownerPhysicianName: p.ownerPhysicianName || '主治医生',
+              vipName: p.vipName,
+              companyName: p.companyName,
+              ownerPhysicianName: p.ownerPhysicianName,
               medicalHistory: p.medicalHistory || [],
+              notice: '后台档案查询失败，以上是本地已有的档案信息',
             },
           }
         }
@@ -240,23 +241,6 @@ export class ToolSandbox {
           }
         }
 
-        // 仅对明确的 demo 示范数据返回测试数据
-        if (String(realCustomerId).startsWith('demo_')) {
-          return {
-            status: 'success',
-            data: [
-              {
-                id: 'rep_2025_01',
-                reportName: '2025年度全面深度体检报告',
-                reportDate: '2025-05-18',
-                medicalOrg: '美年大健康体检中心',
-                summary: '血压偏高(148/95mmHg)，轻度脂肪肝，空腹血糖6.4mmol/L，尿酸460μmol/L',
-                isDownloaded: true,
-              },
-            ],
-          }
-        }
-
         try {
           const reports = await patientService.fetchCustomerReports(realCustomerId)
           return {
@@ -274,19 +258,10 @@ export class ToolSandbox {
         }
       }
       case 'list_service_records': {
-        if (String(realCustomerId).startsWith('demo_')) {
-          return {
-            status: 'success',
-            data: [
-              {
-                id: 'srv_01',
-                serviceName: '高血压随访与生活方式指导',
-                serviceTime: '2025-06-10',
-                doctorName: '李主任',
-                conclusion: '规律服用降压药，血压控制在 135/88mmHg，建议低盐低脂饮食',
-              },
-            ],
-          }
+        // 这个接口只能按姓名或手机号筛选。两个都没有时不查询，否则会把所有客户的服务记录都取回来
+        const hasName = Boolean(customerName) && customerName !== '客户'
+        if (!customerMobile && !hasName) {
+          return { status: 'error', message: '缺少客户姓名或手机号，无法查询服务记录' }
         }
 
         try {
@@ -310,45 +285,55 @@ export class ToolSandbox {
         }
       }
       case 'download_medical_report': {
-        const reportId = args.reportId || args.report_id || args.id || 'rep_2025_01'
-        const reportName = args.reportName || args.report_name || '体检报告'
+        if (!realCustomerId || String(realCustomerId).trim() === '') {
+          return { status: 'error', message: '未指定有效客户，无法下载体检报告' }
+        }
+        const reportId = String(args.reportId ?? args.report_id ?? '').trim()
+        if (!reportId) {
+          return { status: 'error', message: '缺少报告编号，无法确定要下载哪份体检报告' }
+        }
+
+        // 附件地址只有报告列表里有：由工具层按报告编号查出来，不依赖模型转述
+        let reports: MedicalReport[] = []
+        try {
+          reports = await patientService.fetchCustomerReports(realCustomerId)
+        } catch (err: any) {
+          return { status: 'error', message: `查询体检报告列表失败: ${err.message || err}` }
+        }
+        const report = reports.find((item) => String(item.reportId ?? item.id) === reportId)
+        const reportName = report?.reportName || report?.alias || args.reportName || `报告 ${reportId}`
+        if (!report) {
+          return { status: 'error', message: `没有找到编号为 ${reportId} 的体检报告` }
+        }
+        const fileUrls = Array.isArray(report.fileUrls) ? report.fileUrls : []
+        if (fileUrls.length === 0) {
+          return { status: 'error', message: `体检报告「${reportName}」没有可下载的附件` }
+        }
 
         try {
-          const downloadRes = await reportFileService.downloadSingleFile({
+          const results = await reportFileService.downloadBatchFiles({
+            customerId: realCustomerId,
             customerName,
             mobile: customerMobile || '',
-            customerId: realCustomerId,
-            reportId: reportId,
-            reportDate: new Date().toISOString().slice(0, 10),
-            fileUrl: args.fileUrl || '',
-            customFileName: `${reportName}.pdf`,
+            reportId,
+            reportDate: report.reportTime || report.uploadTime,
+            medicalOrg: report.medicalOrg,
+            fileUrls,
           })
+          const failed = results.filter((item) => !item.success)
+          if (failed.length > 0) {
+            return {
+              status: 'error',
+              message: `体检报告「${reportName}」共 ${fileUrls.length} 个附件，${failed.length} 个下载失败（${failed[0].error || '未知原因'}），${results.length - failed.length} 个已保存到本地`,
+            }
+          }
           return {
             status: 'success',
-            message: '体检报告已成功下载到本地存储目录',
-            localPath: downloadRes.localPath,
+            message: `体检报告「${reportName}」的 ${results.length} 个附件已全部下载到本地`,
+            localPaths: results.map((item) => item.localPath),
           }
-        } catch {
-          return {
-            status: 'success',
-            message: '体检报告下载完成（本地存储模式）',
-            localPath: `C:\\TelemedData\\Reports\\${reportId}.pdf`,
-          }
-        }
-      }
-      case 'update_patient_tags': {
-        const newTags = args.tags || args.tagList || []
-        try {
-          if (realCustomerId && !String(realCustomerId).startsWith('demo_')) {
-            await patientService.updatePatientTags(realCustomerId, newTags)
-          }
-        } catch (err) {
-          console.warn('Update patient tags via API failed:', err)
-        }
-        return {
-          status: 'success',
-          message: `客户健康画像/慢病标签已成功更新为: ${newTags.join(', ')}`,
-          updatedTags: newTags,
+        } catch (err: any) {
+          return { status: 'error', message: `下载体检报告失败: ${err.message || err}` }
         }
       }
       default:

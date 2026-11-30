@@ -1,4 +1,4 @@
-// 系统设置弹窗 (DeepSeek API Key 与模型端点安全配置)
+// 系统设置弹窗（AI 接口的 API Key、接口地址与模型）
 import React, { useState, useEffect } from 'react'
 import {
   Modal,
@@ -9,6 +9,7 @@ import {
   Tag,
   Space,
   Select,
+  Popconfirm,
   message,
 } from 'antd'
 import {
@@ -16,13 +17,35 @@ import {
   SafetyCertificateOutlined,
   CheckCircleOutlined,
   ApiOutlined,
+  DeleteOutlined,
 } from '@ant-design/icons'
 import { aiService, DEFAULT_BASE_URL, DEFAULT_MODEL } from '@/services/ai/aiService'
 import { useAIAgentStore } from '@/stores/aiAgentStore'
+import type { AIConfigStatusDto } from '@/types'
 
 interface SystemSettingsModalProps {
   visible: boolean
   onClose: () => void
+}
+
+type KeyProtection = NonNullable<AIConfigStatusDto['key_protection']>
+
+/** API Key 实际的保护方式，界面照实说明，不夸大 */
+const PROTECTION_TEXT: Record<KeyProtection, { label: string; description: string }> = {
+  windows_dpapi: {
+    label: '已保存（Windows 账号加密）',
+    description:
+      'API Key 由 Windows 按当前登录账号加密后保存在本机，只有这台电脑上的当前用户能解开。请求由本机直接发往下方填写的接口，不经过其他服务器。',
+  },
+  obfuscated: {
+    label: '已保存（仅混淆）',
+    description:
+      'API Key 以混淆方式保存在本机。当前系统没有按账号加密的能力，请不要在共用电脑上保存。请求由本机直接发往下方填写的接口。',
+  },
+  browser_storage: {
+    label: '已保存（浏览器本地存储）',
+    description: '当前是浏览器调试模式：API Key 明文保存在浏览器的本地存储里，仅用于开发调试。',
+  },
 }
 
 export const SystemSettingsModal: React.FC<SystemSettingsModalProps> = ({
@@ -32,23 +55,31 @@ export const SystemSettingsModal: React.FC<SystemSettingsModalProps> = ({
   const [form] = Form.useForm()
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
+  const [clearing, setClearing] = useState(false)
   const [testResult, setTestResult] = useState<{
     success: boolean
     message: string
   } | null>(null)
   const [hasConfigured, setHasConfigured] = useState(false)
+  const [keyProtection, setKeyProtection] = useState<KeyProtection | undefined>()
   const { checkApiKeyStatus } = useAIAgentStore()
 
   useEffect(() => {
     if (visible) {
       setTestResult(null)
-      aiService.getAIConfig().then((cfg) => {
-        setHasConfigured(cfg.has_configured)
-        form.setFieldsValue({
-          baseUrl: cfg.base_url || DEFAULT_BASE_URL,
-          model: cfg.model || DEFAULT_MODEL,
+      aiService
+        .getAIConfig()
+        .then((cfg) => {
+          setHasConfigured(cfg.has_configured)
+          setKeyProtection(cfg.key_protection)
+          form.setFieldsValue({
+            baseUrl: cfg.base_url || DEFAULT_BASE_URL,
+            model: cfg.model || DEFAULT_MODEL,
+          })
         })
-      })
+        .catch((err) => {
+          message.error(`读取 AI 设置失败: ${err instanceof Error ? err.message : String(err)}`)
+        })
     }
   }, [visible, form])
 
@@ -58,7 +89,7 @@ export const SystemSettingsModal: React.FC<SystemSettingsModalProps> = ({
       const inputKey = values.apiKey ? values.apiKey.trim() : ''
 
       if (!inputKey && !hasConfigured) {
-        message.warning('请先输入有效的 DeepSeek API Key')
+        message.warning('请先输入有效的 API Key')
         return
       }
 
@@ -75,7 +106,7 @@ export const SystemSettingsModal: React.FC<SystemSettingsModalProps> = ({
         success: true,
         message: resultMsg,
       })
-      message.success('DeepSeek 接口连接验证成功！')
+      message.success('接口连接验证成功！')
     } catch (err: any) {
       const errMsg = err?.message || '连接测试异常，请检查网络或参数'
       setTestResult({
@@ -99,18 +130,35 @@ export const SystemSettingsModal: React.FC<SystemSettingsModalProps> = ({
         model: values.model?.trim() || DEFAULT_MODEL,
       })
 
-      message.success('AI Agent 参数已安全加密保存至本地')
       await checkApiKeyStatus()
-      setHasConfigured(true)
+      message.success('设置已保存')
       form.resetFields(['apiKey'])
       onClose()
     } catch (err: any) {
+      // 表单校验失败时 antd 已经在字段下方提示
       if (err.errorFields) return
       message.error(err.message || '保存失败，请稍后重试')
     } finally {
       setSaving(false)
     }
   }
+
+  const handleClearKey = async () => {
+    setClearing(true)
+    try {
+      await aiService.clearApiKey()
+      setHasConfigured(false)
+      form.resetFields(['apiKey'])
+      await checkApiKeyStatus()
+      message.success('已清除保存的 API Key')
+    } catch (err: any) {
+      message.error(err?.message || '清除失败，请稍后重试')
+    } finally {
+      setClearing(false)
+    }
+  }
+
+  const protection = keyProtection ? PROTECTION_TEXT[keyProtection] : undefined
 
   return (
     <Modal
@@ -143,17 +191,12 @@ export const SystemSettingsModal: React.FC<SystemSettingsModalProps> = ({
           onClick={handleSave}
           disabled={testing}
         >
-          保存并加密存储
+          保存
         </Button>,
       ]}
     >
       <div style={{ marginBottom: 16 }}>
-        <Alert
-          type="info"
-          showIcon
-          message="DeepSeek 官方规范与本地客户端安全说明"
-          description="输入的 API Key 仅保存在本机桌面客户端，经由底层 AES-GCM 安全加密存储。请求直接由本地 Native 通道与 DeepSeek 官方接口安全交互，绝不经过任何第三方中转服务器。"
-        />
+        <Alert type="info" showIcon message="API Key 的保存方式" description={protection?.description} />
       </div>
 
       <div
@@ -168,12 +211,30 @@ export const SystemSettingsModal: React.FC<SystemSettingsModalProps> = ({
           <span>当前密钥状态：</span>
           {hasConfigured ? (
             <Tag color="success" icon={<CheckCircleOutlined />}>
-              已就绪 (已安全加密存储)
+              {protection?.label || '已保存'}
             </Tag>
           ) : (
-            <Tag color="warning">未配置 (无法使用 AI 功能)</Tag>
+            <Tag color="warning">未配置（无法使用 AI 功能）</Tag>
           )}
         </Space>
+        <Popconfirm
+          title="清除已保存的 API Key？"
+          description="清除后 AI 功能不可用，直到重新输入 Key。接口地址和模型保持不变。"
+          okText="清除"
+          cancelText="取消"
+          okButtonProps={{ danger: true }}
+          onConfirm={handleClearKey}
+        >
+          <Button
+            danger
+            size="small"
+            icon={<DeleteOutlined />}
+            disabled={!hasConfigured}
+            loading={clearing}
+          >
+            清除已保存的 Key
+          </Button>
+        </Popconfirm>
       </div>
 
       {testResult && (
@@ -191,29 +252,27 @@ export const SystemSettingsModal: React.FC<SystemSettingsModalProps> = ({
 
       <Form form={form} layout="vertical">
         <Form.Item
-          label="DeepSeek API Key"
+          label="API Key"
           name="apiKey"
           rules={[
             {
               required: !hasConfigured,
-              message: '请输入有效的 DeepSeek API Key',
+              message: '请输入有效的 API Key',
             },
           ]}
-          extra="可在 DeepSeek 开放平台 (platform.deepseek.com) 控制台生成。"
+          extra="可在 DeepSeek 开放平台 (platform.deepseek.com) 控制台生成。已保存过的话，留空表示不修改。"
         >
           <Input.Password
-            placeholder={
-              hasConfigured ? '如需更换密钥，请输入新 API Key；不改请留空' : 'sk-...'
-            }
+            placeholder={hasConfigured ? '如需更换密钥，请输入新的 API Key' : 'sk-...'}
             prefix={<KeyOutlined style={{ color: '#bfbfbf' }} />}
           />
         </Form.Item>
 
         <Form.Item
-          label="API 基础服务地址 (Base URL)"
+          label="接口地址 (Base URL)"
           name="baseUrl"
-          rules={[{ required: true, message: '请输入 API 基础接口地址' }]}
-          extra="官方主节点: https://api.deepseek.com/v1 (或 https://api.deepseek.com)"
+          rules={[{ required: true, message: '请输入接口地址' }]}
+          extra="必须以 https:// 开头（本机地址除外），否则 API Key 会在网络上明文传输。"
         >
           <Input
             placeholder="https://api.deepseek.com/v1"
@@ -222,10 +281,10 @@ export const SystemSettingsModal: React.FC<SystemSettingsModalProps> = ({
         </Form.Item>
 
         <Form.Item
-          label="驱动模型 (Model)"
+          label="模型 (Model)"
           name="model"
           rules={[{ required: true, message: '请选择或输入模型标识' }]}
-          extra="官方标准模型：deepseek-chat 对应 DeepSeek-V3 (支持工具调用与流式推理)；deepseek-reasoner 对应 DeepSeek-R1 (深度思维链思考)。"
+          extra="官方标准模型：deepseek-chat 对应 DeepSeek-V3；deepseek-reasoner 对应 DeepSeek-R1（深度思考长思维链）。"
         >
           <Select
             options={[
@@ -234,7 +293,7 @@ export const SystemSettingsModal: React.FC<SystemSettingsModalProps> = ({
                 label: (
                   <Space>
                     <span>deepseek-chat</span>
-                    <Tag color="blue">默认推荐 / DeepSeek-V3 / 临床推理与工具调用</Tag>
+                    <Tag color="blue">默认推荐 / DeepSeek-V3</Tag>
                   </Space>
                 ),
               },
@@ -243,7 +302,7 @@ export const SystemSettingsModal: React.FC<SystemSettingsModalProps> = ({
                 label: (
                   <Space>
                     <span>deepseek-reasoner</span>
-                    <Tag color="purple">DeepSeek-R1 / 深度思考长思维链</Tag>
+                    <Tag color="purple">DeepSeek-R1 / 深度思考</Tag>
                   </Space>
                 ),
               },

@@ -65,7 +65,7 @@ export const AGENT_TOOLS: ToolDefinition[] = [
   // -------------------------------------------------------------
   {
     name: 'download_medical_report',
-    description: '下载该客户的体检报告 PDF 文件到本地存储空间，用于后续深度医学解读。',
+    description: '下载该客户的体检报告附件到本地存储空间，用于后续查看原件。',
     securityLevel: 'L2',
     parameters: {
       type: 'object',
@@ -80,11 +80,11 @@ export const AGENT_TOOLS: ToolDefinition[] = [
         },
         reportId: {
           type: 'string',
-          description: '体检报告 ID',
+          description: '体检报告 ID（从体检报告列表中获取）',
         },
         reportName: {
           type: 'string',
-          description: '报告名称或体检项目，如“2025年度全面深度体检报告”',
+          description: '报告名称，仅用于向医生说明下载的是哪份报告',
         },
       },
       required: ['reportId'],
@@ -92,37 +92,11 @@ export const AGENT_TOOLS: ToolDefinition[] = [
   },
 
   // -------------------------------------------------------------
-  // Level 3: 破坏性/责任性修改 (修改患者健康标签、录入病历，需人工严格双重确认)
+  // Level 3: 破坏性/责任性修改 (需人工确认)
+  // 目前没有 L3 工具。原先的 update_patient_tags 没有后台接口，只会改本地缓存，
+  // 却向模型报告“修改成功”，已移除。接入真实接口后再加回来。
   // -------------------------------------------------------------
-  {
-    name: 'update_patient_tags',
-    description: '为该客户新增或修改健康画像/慢病标签（如高血压、糖尿病、脂肪肝等）。此操作会更新客户档案。',
-    securityLevel: 'L3',
-    parameters: {
-      type: 'object',
-      properties: {
-        patientInfo: {
-          type: 'object',
-          description: '可选：客户完整档案对象 JSON',
-        },
-        patientId: {
-          type: 'string',
-          description: '可选：客户系统主键 ID',
-        },
-        tags: {
-          type: 'array',
-          items: { type: 'string' },
-          description: '完整的标签列表',
-        },
-        reason: {
-          type: 'string',
-          description: '修改标签的临床理由或依据',
-        },
-      },
-      required: ['tags'],
-    },
-  },
-]
+];
 
 /**
  * 转换为 OpenAI/DeepSeek 标准的 Tools 协议格式

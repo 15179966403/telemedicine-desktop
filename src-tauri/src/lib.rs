@@ -137,10 +137,9 @@ pub fn run() {
             cleanup_old_security_records,
 
             // AI Person Agent 相关命令
-            ai_save_api_key,
-            ai_get_api_key_status,
             ai_save_config,
             ai_get_config,
+            ai_clear_api_key,
             ai_test_connection,
             ai_chat_stream,
             ai_abort_generation,

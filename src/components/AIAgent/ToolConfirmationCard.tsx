@@ -49,6 +49,17 @@ export const ToolConfirmationCard: React.FC<ToolConfirmationCardProps> = ({
         </Tag>
       </div>
 
+      {/* 让医生核对这次操作作用于哪位客户 */}
+      <div style={{ marginBottom: 8 }}>
+        {confirmation.customerName ? (
+          <Text type="secondary">
+            作用客户：<Text strong>{confirmation.customerName}</Text>
+          </Text>
+        ) : (
+          <Text type="danger">未能识别这次操作作用于哪位客户，建议拒绝。</Text>
+        )}
+      </div>
+
       <Paragraph style={{ margin: '8px 0', color: '#434343' }}>
         {confirmation.description}
       </Paragraph>

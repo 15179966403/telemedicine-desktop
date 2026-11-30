@@ -12,6 +12,7 @@ import {
   Drawer,
   Table,
   Badge,
+  Empty,
 } from 'antd'
 import {
   UserOutlined,
@@ -19,7 +20,6 @@ import {
   SearchOutlined,
   RobotOutlined,
   SettingOutlined,
-  FilePdfOutlined,
   ScheduleOutlined,
   HistoryOutlined,
   BulbOutlined,
@@ -28,7 +28,6 @@ import { BackButton } from '@/components/BackButton'
 import { useAIAgentStore } from '@/stores/aiAgentStore'
 import { patientService } from '@/services/patientService'
 import { AgentChatInterface } from '@/components/AIAgent/AgentChatInterface'
-import { ReportAnalysisDrawer } from '@/components/AIAgent/ReportAnalysisDrawer'
 import { HealthSchemeGenerator } from '@/components/AIAgent/HealthSchemeGenerator'
 import { SystemSettingsModal } from '@/components/AIAgent/SystemSettingsModal'
 import type { Patient } from '@/types'
@@ -36,59 +35,12 @@ import type { Patient } from '@/types'
 const { Header, Sider, Content } = Layout
 const { Title, Text, Paragraph } = Typography
 
-const DEMO_PATIENTS: Patient[] = [
-  {
-    id: 'demo_101',
-    customerId: 'C1001',
-    name: '张建国 (示范客户)',
-    age: 48,
-    gender: 'male',
-    phone: '13912345678',
-    tags: ['高血压', '脂肪肝', '高尿酸'],
-    vipName: '白金VIP',
-    companyName: '远大科技集团',
-    ownerPhysicianName: '李主任',
-    medicalHistory: [],
-    createdAt: new Date(),
-    updatedAt: new Date(),
-  },
-  {
-    id: 'demo_102',
-    customerId: 'C1002',
-    name: '王丽华 (示范客户)',
-    age: 42,
-    gender: 'female',
-    phone: '13887654321',
-    tags: ['甲状腺结节', '骨质疏松风险'],
-    vipName: '黄金VIP',
-    companyName: '中创融汇金融',
-    ownerPhysicianName: '张副主任',
-    medicalHistory: [],
-    createdAt: new Date(),
-    updatedAt: new Date(),
-  },
-  {
-    id: 'demo_103',
-    customerId: 'C1003',
-    name: '陈明远 (示范客户)',
-    age: 56,
-    gender: 'male',
-    phone: '13766668888',
-    tags: ['空腹高血糖', '冠心病待排'],
-    vipName: '钻石VIP',
-    companyName: '恒信资产控股',
-    ownerPhysicianName: '王专家',
-    medicalHistory: [],
-    createdAt: new Date(),
-    updatedAt: new Date(),
-  },
-]
-
 export const AIAgentWorkspacePage: React.FC = () => {
   const {
     currentPatient,
     currentSession,
     toolAudits,
+    isGenerating,
     checkApiKeyStatus,
     setCurrentPatient,
     refreshToolAudits,
@@ -101,7 +53,6 @@ export const AIAgentWorkspacePage: React.FC = () => {
 
   // 弹窗与抽屉控制
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [reportDrawerOpen, setReportDrawerOpen] = useState(false)
   const [schemeDrawerOpen, setSchemeDrawerOpen] = useState(false)
   const [auditDrawerOpen, setAuditDrawerOpen] = useState(false)
 
@@ -115,26 +66,11 @@ export const AIAgentWorkspacePage: React.FC = () => {
         page: 1,
         pageSize: 50,
       })
-      let list = res.patients || []
-      if (list.length === 0 && !name && !phone) {
-        // 后台无数据或离线时自动载入高质量示范客户，确保随时可用
-        list = DEMO_PATIENTS
-      }
-      setPatients(list)
-      // 如果未选定客户且有客户数据，默认选第一个
-      if (!currentPatient && list.length > 0) {
-        setCurrentPatient(list[0])
-      }
+      // 查不到就是查不到：不用示范数据顶替，也不替医生默认选中哪位客户
+      setPatients(res.patients || [])
     } catch (e) {
-      console.warn('Failed to load patient list, fallback to demo patients:', e)
-      if (!name && !phone) {
-        setPatients(DEMO_PATIENTS)
-        if (!currentPatient) {
-          setCurrentPatient(DEMO_PATIENTS[0])
-        }
-      } else {
-        setPatients([])
-      }
+      console.warn('Failed to load patient list:', e)
+      setPatients([])
     } finally {
       setLoadingPatients(false)
     }
@@ -193,13 +129,6 @@ export const AIAgentWorkspacePage: React.FC = () => {
         </Space>
 
         <Space size="middle">
-          <Button
-            icon={<FilePdfOutlined />}
-            disabled={!currentPatient}
-            onClick={() => setReportDrawerOpen(true)}
-          >
-            体检报告解读
-          </Button>
           <Button
             icon={<ScheduleOutlined />}
             disabled={!currentPatient}
@@ -264,6 +193,7 @@ export const AIAgentWorkspacePage: React.FC = () => {
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <Text type="secondary" style={{ fontSize: 12 }}>
                   共 {filteredPatients.length} 位客户
+                  {isGenerating && ' · 回答完成前不能切换客户'}
                 </Text>
                 <Space size={6}>
                   <Button size="small" onClick={handleReset}>
@@ -287,17 +217,28 @@ export const AIAgentWorkspacePage: React.FC = () => {
               <List
                 loading={loadingPatients}
                 dataSource={filteredPatients}
+                locale={{
+                  emptyText: (
+                    <Empty
+                      image={Empty.PRESENTED_IMAGE_SIMPLE}
+                      description="没有查询到客户。可以换个姓名或手机号再查；离线时请联网后重试。"
+                    />
+                  ),
+                }}
                 renderItem={(item) => {
-                  const isSelected = currentPatient?.id === item.id
+                  const isSelected = String(currentPatient?.id) === String(item.id)
+                  // AI 回答期间切换客户会打断回答，也容易把两位客户的对话看混，先锁住
+                  const isLocked = isGenerating && !isSelected
                   return (
                     <List.Item
                       key={item.id}
-                      onClick={() => setCurrentPatient(item)}
+                      onClick={isLocked ? undefined : () => setCurrentPatient(item)}
                       style={{
                         padding: '12px',
                         borderRadius: 8,
                         marginBottom: 8,
-                        cursor: 'pointer',
+                        cursor: isLocked ? 'not-allowed' : 'pointer',
+                        opacity: isLocked ? 0.55 : 1,
                         background: isSelected ? '#e6f7ff' : '#ffffff',
                         border: isSelected ? '1px solid #91d5ff' : '1px solid #f0f0f0',
                         transition: 'all 0.2s',
@@ -387,7 +328,6 @@ export const AIAgentWorkspacePage: React.FC = () => {
 
       {/* 弹窗与抽屉 */}
       <SystemSettingsModal visible={settingsOpen} onClose={() => setSettingsOpen(false)} />
-      <ReportAnalysisDrawer visible={reportDrawerOpen} onClose={() => setReportDrawerOpen(false)} />
       <HealthSchemeGenerator visible={schemeDrawerOpen} onClose={() => setSchemeDrawerOpen(false)} />
 
       {/* 工具审计日志抽屉 */}

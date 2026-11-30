@@ -1,6 +1,7 @@
 // AI 对话交互界面 (采用 @ant-design/x 现代化 AI 组件库升级)
 import React, { useState, useRef, useEffect } from 'react'
 import {
+  Alert,
   Space,
   Typography,
   Tag,
@@ -23,7 +24,6 @@ import {
   CheckCircleOutlined,
   CopyOutlined,
   ClearOutlined,
-  FileSearchOutlined,
   MedicineBoxOutlined,
   ScheduleOutlined,
   HeartOutlined,
@@ -50,6 +50,7 @@ export const AgentChatInterface: React.FC<AgentChatInterfaceProps> = ({
     streamingReasoning,
     pendingConfirmations,
     isApiKeyConfigured,
+    persistenceDegraded,
     sendMessage,
     abortGeneration,
     resolveConfirmation,
@@ -90,14 +91,8 @@ export const AgentChatInterface: React.FC<AgentChatInterfaceProps> = ({
     message.success('已复制到剪贴板')
   }
 
-  // 快捷提示卡片项
+  // 快捷提示卡片项（体检报告暂时读不到正文，所以没有“解读体检报告”这一项）
   const promptItems = [
-    {
-      key: 'report',
-      icon: <FileSearchOutlined style={{ color: '#1677ff' }} />,
-      label: '解读最新体检报告',
-      description: '汇总异常指标、解读潜在慢病风险并提示专科复诊建议',
-    },
     {
       key: 'history',
       icon: <MedicineBoxOutlined style={{ color: '#52c41a' }} />,
@@ -166,8 +161,10 @@ export const AgentChatInterface: React.FC<AgentChatInterfaceProps> = ({
               </Tag>
             </div>
             <Text type="secondary" style={{ fontSize: 12 }}>
-              服务客户：{currentPatient?.name || '未指定'} · 唯一固化 Session
-              (纯前端 SQLite 存储)
+              服务客户：{currentPatient?.name || '未指定'} ·{' '}
+              {persistenceDegraded
+                ? '对话记录暂存在本机缓存里'
+                : '对话记录保存在本机数据库'}
             </Text>
           </div>
         </Space>
@@ -207,6 +204,17 @@ export const AgentChatInterface: React.FC<AgentChatInterfaceProps> = ({
         </Space>
       </div>
 
+      {/* 对话记录没能写进本地数据库时，明确告诉医生 */}
+      {persistenceDegraded && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ margin: '12px 24px 0', borderRadius: 8 }}
+          message="对话记录暂时无法存入本地数据库"
+          description="目前的对话只临时保存在本机，换电脑或清理应用数据后会丢失。"
+        />
+      )}
+
       {/* 消息滚动流 */}
       <div
         ref={chatContainerRef}
@@ -219,8 +227,20 @@ export const AgentChatInterface: React.FC<AgentChatInterfaceProps> = ({
           gap: 20,
         }}
       >
-        {/* 会话为空时的欢迎 Banner 与快捷指令卡 */}
-        {activeMessages.length === 0 && !isGenerating && (
+        {/* 还没有选定客户：先提示选客户，不提供快捷指令 */}
+        {!currentPatient && (
+          <div style={{ maxWidth: 720, margin: '40px auto', width: '100%' }}>
+            <Alert
+              type="info"
+              showIcon
+              message="请先在左侧选择一位客户"
+              description="AI 助理的查询和分析都是针对某一位客户的。选定客户后，就可以在这里提问或使用快捷指令。"
+            />
+          </div>
+        )}
+
+        {/* 选定客户、会话为空时的欢迎 Banner 与快捷指令卡 */}
+        {currentPatient && activeMessages.length === 0 && !isGenerating && (
           <div
             style={{
               maxWidth: 720,
@@ -251,7 +271,7 @@ export const AgentChatInterface: React.FC<AgentChatInterfaceProps> = ({
                 </div>
               }
               title={`您好，我是为 ${currentPatient?.name || '当前客户'} 服务的专属健康管理 AI 助理`}
-              description="由 DeepSeek 原生大模型驱动。支持体检指标深度解读、人机协同安全工具调度、个性化随访日程与慢病生活方式处方生成。"
+              description="由 DeepSeek 大模型驱动。可以查询客户档案、体检报告列表和服务记录，协助拟定随访日程与慢病生活方式方案。"
             />
 
             <Prompts
@@ -537,9 +557,12 @@ export const AgentChatInterface: React.FC<AgentChatInterfaceProps> = ({
             onChange={setInputVal}
             onSubmit={(text) => handleSend(text)}
             loading={isGenerating}
+            disabled={!currentPatient}
             onCancel={abortGeneration}
             placeholder={
-              isApiKeyConfigured
+              !currentPatient
+                ? '请先在左侧选择一位客户…'
+                : isApiKeyConfigured
                 ? `针对 ${currentPatient?.name || '当前客户'} 发送临床问询、指令或病情描述 (Enter 发送，Shift+Enter 换行)...`
                 : '请先配置 DeepSeek API Key 即可开始推演...'
             }
@@ -563,7 +586,7 @@ export const AgentChatInterface: React.FC<AgentChatInterfaceProps> = ({
               按 <Text keyboard>Enter</Text> 发送 · <Text keyboard>Shift + Enter</Text> 换行 · 本地 SQLite 原子幂等保障
             </Text>
             <Text type="secondary" style={{ fontSize: 12 }}>
-              支持 L1 自动调度 / L2 报告下载审批 / L3 方案入库人机确认
+              只读查询自动执行 · 下载体检报告前会请医生确认
             </Text>
           </div>
         </div>
