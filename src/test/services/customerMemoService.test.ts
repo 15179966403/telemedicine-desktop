@@ -284,6 +284,22 @@ describe('CustomerMemoService', () => {
       expect(vi.mocked(URL.createObjectURL).mock.calls[0][0]).toMatchObject({ type: 'image/png' })
     })
 
+    it('IPC 退回 postMessage 返回字节数组时也能正常生成照片 Blob', async () => {
+      mockedInvoke.mockResolvedValue([0xff, 0xd8, 0xff, 0xe0])
+
+      await service.getImageUrl(image('a1'), 'thumb')
+
+      const blob = vi.mocked(URL.createObjectURL).mock.calls[0][0] as Blob
+      expect(blob.size).toBe(4)
+      const buffer = await new Promise<ArrayBuffer>((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(reader.result as ArrayBuffer)
+        reader.onerror = () => reject(reader.error)
+        reader.readAsArrayBuffer(blob)
+      })
+      expect(Array.from(new Uint8Array(buffer))).toEqual([0xff, 0xd8, 0xff, 0xe0])
+    })
+
     it('读取失败后可以重试', async () => {
       mockedInvoke.mockRejectedValueOnce('文件不存在')
       await expect(service.getImageUrl(image('a1'), 'thumb')).rejects.toBe('文件不存在')

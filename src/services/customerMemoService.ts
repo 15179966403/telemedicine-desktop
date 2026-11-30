@@ -204,14 +204,15 @@ export class CustomerMemoService {
     }
 
     const task = (async () => {
-      const buffer = await invoke<ArrayBuffer>('read_memo_image', {
+      const raw = await invoke<ArrayBuffer | number[]>('read_memo_image', {
         customerId: image.customerId,
         imageId: image.id,
         kind,
       })
+      const bytes = raw instanceof ArrayBuffer ? raw : new Uint8Array(raw)
       // 缩略图统一是 JPEG，原图沿用保存时的类型
       const url = URL.createObjectURL(
-        new Blob([buffer], {
+        new Blob([bytes], {
           type: kind === 'thumb' ? 'image/jpeg' : image.mimeType || 'image/jpeg',
         })
       )

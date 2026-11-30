@@ -213,16 +213,28 @@ pub async fn save_customer_memo_content(
     .await
 }
 
+/// 从 IPC 请求体中取出原始二进制数据；若前端退回到 postMessage 通道，会把字节数组序列化成 JSON 数组，这里一并兼容
+fn extract_raw_body(body: &InvokeBody) -> Result<Vec<u8>, String> {
+    match body {
+        InvokeBody::Raw(bytes) => Ok(bytes.clone()),
+        InvokeBody::Json(serde_json::Value::Array(items)) => items
+            .iter()
+            .map(|value| {
+                value
+                    .as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .ok_or_else(|| "照片数据格式错误：需要二进制内容".to_string())
+            })
+            .collect(),
+        InvokeBody::Json(_) => Err("照片数据格式错误：需要二进制内容".to_string()),
+    }
+}
+
 /// 添加一张便签照片。原图与缩略图以二进制原样传输，布局见 `memo::parse_add_image_payload`
 #[tauri::command]
 pub async fn add_memo_image(app: AppHandle, request: Request<'_>) -> Result<MemoImage, String> {
     // 整段请求体就是照片数据；先完整取出，后续处理不占用 IPC 消息
-    let body: Vec<u8> = match request.body() {
-        InvokeBody::Raw(bytes) => bytes.clone(),
-        InvokeBody::Json(_) => {
-            return Err("照片数据格式错误：需要二进制内容".to_string());
-        }
-    };
+    let body = extract_raw_body(request.body())?;
 
     let library = resolve_library(&app)?;
     if !library.available {
@@ -297,11 +309,12 @@ mod tests {
 
     const JPEG_HEAD: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0];
 
+    /// 目录放在最后声明、最后释放：数据库连接关掉之后再删临时目录，否则 Windows 上会删不掉
     struct TestContext {
-        dir: tempfile::TempDir,
         connection: crate::database::connection::DbConnection,
         dao: MemoDao,
         library: memo::MemoLibrary,
+        dir: tempfile::TempDir,
     }
 
     fn setup() -> TestContext {
@@ -492,5 +505,20 @@ mod tests {
         assert!(normalize_id("..".to_string(), "编号").is_err());
         assert!(normalize_id(" a/b ".to_string(), "编号").is_err());
         assert_eq!(normalize_id(" 123 ".to_string(), "编号").unwrap(), "123");
+    }
+
+    #[test]
+    fn extract_raw_body_supports_raw_and_json_byte_array_fallback() {
+        assert_eq!(
+            extract_raw_body(&InvokeBody::Raw(vec![1, 2, 3])).unwrap(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            extract_raw_body(&InvokeBody::Json(serde_json::json!([1, 2, 255]))).unwrap(),
+            vec![1, 2, 255]
+        );
+        assert!(extract_raw_body(&InvokeBody::Json(serde_json::json!({ "a": 1 }))).is_err());
+        assert!(extract_raw_body(&InvokeBody::Json(serde_json::json!([256]))).is_err());
+        assert!(extract_raw_body(&InvokeBody::Json(serde_json::json!(["x"]))).is_err());
     }
 }

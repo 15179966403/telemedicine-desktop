@@ -186,12 +186,21 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tempfile::tempdir;
 
-    fn create_dao() -> MemoDao {
-        let temp_dir = tempdir().unwrap();
-        let conn = Connection::open(temp_dir.path().join("test.db")).unwrap();
+    /// 目录放在最后声明、最后释放：数据库连接关掉之后再删临时目录
+    struct TestDb {
+        dao: MemoDao,
+        _dir: tempfile::TempDir,
+    }
+
+    fn create_dao() -> TestDb {
+        let dir = tempdir().unwrap();
+        let conn = Connection::open(dir.path().join("test.db")).unwrap();
         conn.execute("PRAGMA foreign_keys = ON", []).unwrap();
         MigrationManager::new().run_migrations(&conn).unwrap();
-        MemoDao::with_connection(Arc::new(Mutex::new(conn)))
+        TestDb {
+            dao: MemoDao::with_connection(Arc::new(Mutex::new(conn))),
+            _dir: dir,
+        }
     }
 
     fn sample_image(id: &str, customer_id: &str) -> MemoImage {
@@ -215,7 +224,8 @@ mod tests {
 
     #[test]
     fn memo_text_is_created_then_updated() {
-        let dao = create_dao();
+        let db = create_dao();
+        let dao = &db.dao;
         assert!(dao.get_memo("C001").unwrap().is_none());
 
         let created = dao.save_memo_content("C001", "第一次记录").unwrap();
@@ -235,7 +245,8 @@ mod tests {
 
     #[test]
     fn images_are_listed_in_added_order_and_per_customer() {
-        let dao = create_dao();
+        let db = create_dao();
+        let dao = &db.dao;
         let mut a1 = sample_image("a1", "C001");
         let mut a2 = sample_image("a2", "C001");
         let mut b1 = sample_image("b1", "C002");
@@ -254,7 +265,8 @@ mod tests {
 
     #[test]
     fn soft_delete_hides_image_but_keeps_record() {
-        let dao = create_dao();
+        let db = create_dao();
+        let dao = &db.dao;
         let mut image = sample_image("a1", "C001");
         dao.append_image(&mut image).unwrap();
 
@@ -273,7 +285,8 @@ mod tests {
 
     #[test]
     fn stored_fields_round_trip() {
-        let dao = create_dao();
+        let db = create_dao();
+        let dao = &db.dao;
         let mut image = MemoImage {
             file_name: None,
             mime_type: Some("image/png".to_string()),
