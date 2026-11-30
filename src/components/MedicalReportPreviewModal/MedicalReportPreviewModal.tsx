@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react'
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import {
   Modal,
   Watermark,
@@ -9,6 +9,8 @@ import {
   Empty,
   Select,
   Tooltip,
+  Spin,
+  Alert,
 } from 'antd'
 import {
   FileProtectOutlined,
@@ -25,12 +27,39 @@ import {
   RightOutlined,
   DownloadOutlined,
   FolderOpenOutlined,
+  ExportOutlined,
 } from '@ant-design/icons'
 import type { MedicalReport } from '@/types'
+import { reportFileService, type ReportStatusResult } from '@/services'
 import { useAuthStore } from '@/stores/authStore'
 import { PdfViewer } from '@/components/PdfViewer'
+import { API_BASE_URL } from '@/utils/constants'
+import {
+  detectBinaryFileKind,
+  guessImageMimeFromUrl,
+  isLocalFileSystemPath,
+  normalizeReportFileUrls,
+  resolveRemoteFileUrl,
+} from '@/utils/helpers'
 
 const { Text } = Typography
+
+function extractFileExtensionLabel(url: string): string {
+  const cleanPath = (url || '').split('#')[0].split('?')[0]
+  if (/^data:([^;,]+)/i.test(cleanPath)) {
+    const mime = cleanPath.match(/^data:image\/([a-z0-9+.-]+)/i)?.[1]
+    return mime ? mime.toUpperCase() : '图片'
+  }
+  const fileName = cleanPath.split('/').pop() || cleanPath.split('\\').pop() || ''
+  const dotIdx = fileName.lastIndexOf('.')
+  if (dotIdx > 0 && dotIdx < fileName.length - 1) {
+    const ext = fileName.slice(dotIdx + 1).toUpperCase()
+    if (/^[A-Z0-9]{1,8}$/.test(ext)) {
+      return ext
+    }
+  }
+  return '文件'
+}
 
 export interface MedicalReportPreviewModalProps {
   visible: boolean
@@ -38,6 +67,8 @@ export interface MedicalReportPreviewModalProps {
   onClose: () => void
   onDownloadReport?: (report: MedicalReport) => void
   onOpenReportFolder?: (report: MedicalReport) => void
+  onOpenLocalFile?: (localPath: string) => void
+  reportStatus?: ReportStatusResult | null
   isDownloading?: boolean
   isLocallyDownloaded?: boolean
 }
@@ -48,30 +79,36 @@ export const MedicalReportPreviewModal: React.FC<MedicalReportPreviewModalProps>
   onClose,
   onDownloadReport,
   onOpenReportFolder,
+  onOpenLocalFile,
+  reportStatus,
   isDownloading,
   isLocallyDownloaded,
 }) => {
   const [activeUrlIndex, setActiveUrlIndex] = useState(0)
   const [imageScale, setImageScale] = useState(1)
   const [imageRotation, setImageRotation] = useState(0)
+  const [imageBlobUrl, setImageBlobUrl] = useState<string | null>(null)
+  const [imageLoading, setImageLoading] = useState(false)
+  const [imageError, setImageError] = useState<string | null>(null)
+  const [probeState, setProbeState] = useState<{
+    status: 'idle' | 'loading' | 'pdf' | 'image' | 'unsupported' | 'error'
+    pdfBytes?: Uint8Array
+    imageUrl?: string
+    error?: string
+  }>({ status: 'idle' })
+  const [reloadSeed, setReloadSeed] = useState(0)
   const itemRefs = useRef<(HTMLElement | null)[]>([])
 
   const currentUser = useAuthStore(state => state.user)
 
-  // 规范化获取所有附件 URL
-  const fileUrls = useMemo(() => {
-    if (!report) return []
-    if (Array.isArray(report.fileUrls)) {
-      return report.fileUrls.filter(Boolean)
-    }
-    if (typeof report.fileUrls === 'string') {
-      return (report.fileUrls as string)
-        .split(',')
-        .map(s => s.trim())
-        .filter(Boolean)
-    }
-    return []
+  // 提取并规范化所有报告文件 URL（兼容数组、逗号拼接字符串与嵌套逗号字符串数组）
+  const rawFileUrls = useMemo(() => {
+    return normalizeReportFileUrls(report?.fileUrls)
   }, [report])
+
+  const fileUrls = useMemo(() => {
+    return rawFileUrls.map(url => resolveRemoteFileUrl(url, API_BASE_URL))
+  }, [rawFileUrls])
 
   // 重置状态
   useEffect(() => {
@@ -128,22 +165,214 @@ export const MedicalReportPreviewModal: React.FC<MedicalReportPreviewModalProps>
     }
   }, [activeUrlIndex])
 
+  const activeRawUrl = rawFileUrls[activeUrlIndex] || ''
   const activeUrl = fileUrls[activeUrlIndex] || ''
+
+  const matchedLocalPath = useMemo(() => {
+    const files = reportStatus?.files || []
+    const matched =
+      files.find(
+        f =>
+          f.exists &&
+          Boolean(f.localPath) &&
+          (f.url === activeRawUrl || f.url === activeUrl)
+      ) ||
+      (files[activeUrlIndex]?.exists && files[activeUrlIndex]?.localPath
+        ? files[activeUrlIndex]
+        : undefined)
+    return matched?.localPath || ''
+  }, [reportStatus, activeRawUrl, activeUrl, activeUrlIndex])
+
+  const activePreviewSource = matchedLocalPath || activeUrl
 
   // 判断是否为图片
   const isImageFile = useMemo(() => {
-    if (!activeUrl) return false
-    const cleanUrl = activeUrl.split('?')[0].toLowerCase()
+    const target = activePreviewSource || activeUrl
+    if (!target) return false
+    if (/^data:image\//i.test(target)) return true
+    const cleanUrl = target.split('#')[0].split('?')[0].toLowerCase()
     const imageExtensions = ['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.svg', '.webp']
     return imageExtensions.some(ext => cleanUrl.endsWith(ext))
-  }, [activeUrl])
+  }, [activePreviewSource, activeUrl])
 
   // 判断是否为 PDF
   const isPdfFile = useMemo(() => {
-    if (!activeUrl) return false
-    const cleanUrl = activeUrl.split('?')[0].toLowerCase()
+    const target = activePreviewSource || activeUrl
+    if (!target) return false
+    const cleanUrl = target.split('#')[0].split('?')[0].toLowerCase()
     return cleanUrl.endsWith('.pdf')
-  }, [activeUrl])
+  }, [activePreviewSource, activeUrl])
+
+  const loadImageViaBytes = useCallback(async (source: string) => {
+    const bytes = await reportFileService.getReportFileBytes(source)
+    const detected = detectBinaryFileKind(bytes)
+    const mimeType = detected.mimeType || guessImageMimeFromUrl(source) || 'image/png'
+    return URL.createObjectURL(new Blob([bytes], { type: mimeType }))
+  }, [])
+
+  // 图片加载与本地/跨域兜底
+  useEffect(() => {
+    let cancelled = false
+    let createdObjectUrl: string | null = null
+
+    setImageBlobUrl(null)
+    setImageError(null)
+    setImageLoading(false)
+
+    if (!visible || !activePreviewSource || !isImageFile) {
+      return
+    }
+
+    if (isLocalFileSystemPath(activePreviewSource)) {
+      setImageLoading(true)
+      loadImageViaBytes(activePreviewSource)
+        .then(objUrl => {
+          if (cancelled) {
+            URL.revokeObjectURL(objUrl)
+            return
+          }
+          createdObjectUrl = objUrl
+          setImageBlobUrl(objUrl)
+        })
+        .catch((err: any) => {
+          if (!cancelled) {
+            setImageError(err?.message || '图片加载失败，请重试或使用外部打开')
+          }
+        })
+        .finally(() => {
+          if (!cancelled) {
+            setImageLoading(false)
+          }
+        })
+    }
+
+    return () => {
+      cancelled = true
+      if (createdObjectUrl) {
+        URL.revokeObjectURL(createdObjectUrl)
+      }
+    }
+  }, [visible, activePreviewSource, isImageFile, reloadSeed, loadImageViaBytes])
+
+  const handleImageTagError = useCallback(async () => {
+    if (!activePreviewSource || imageBlobUrl || imageLoading) return
+    try {
+      setImageLoading(true)
+      setImageError(null)
+      const objUrl = await loadImageViaBytes(activePreviewSource)
+      setImageBlobUrl(objUrl)
+    } catch (err: any) {
+      setImageError(err?.message || '图片加载失败，请尝试重新加载或外部打开')
+    } finally {
+      setImageLoading(false)
+    }
+  }, [activePreviewSource, imageBlobUrl, imageLoading, loadImageViaBytes])
+
+  useEffect(() => {
+    return () => {
+      if (imageBlobUrl) {
+        URL.revokeObjectURL(imageBlobUrl)
+      }
+    }
+  }, [imageBlobUrl])
+
+  // 无后缀 / 动态接口附件：通过后端安全读取二进制并根据魔数自动识别 PDF 或图片（禁止使用受 CSP 拦截的 iframe）
+  useEffect(() => {
+    let cancelled = false
+    let createdObjectUrl: string | null = null
+
+    if (!visible || !activePreviewSource || isPdfFile || isImageFile) {
+      setProbeState({ status: 'idle' })
+      return
+    }
+
+    setProbeState({ status: 'loading' })
+
+    reportFileService
+      .getReportFileBytes(activePreviewSource)
+      .then((bytes: Uint8Array) => {
+        if (cancelled) return
+        const detected = detectBinaryFileKind(bytes)
+        if (detected.kind === 'pdf') {
+          setProbeState({ status: 'pdf', pdfBytes: bytes })
+          return
+        }
+        if (detected.kind === 'image') {
+          const objUrl = URL.createObjectURL(
+            new Blob([bytes], { type: detected.mimeType || 'image/png' })
+          )
+          createdObjectUrl = objUrl
+          setProbeState({ status: 'image', imageUrl: objUrl })
+          return
+        }
+        setProbeState({ status: 'unsupported' })
+      })
+      .catch((err: any) => {
+        if (!cancelled) {
+          setProbeState({
+            status: 'error',
+            error: err?.message || '报告附件加载失败，请重试或使用浏览器打开',
+          })
+        }
+      })
+
+    return () => {
+      cancelled = true
+      if (createdObjectUrl) {
+        URL.revokeObjectURL(createdObjectUrl)
+      }
+    }
+  }, [visible, activePreviewSource, isPdfFile, isImageFile, reloadSeed])
+
+  const handleOpenExternal = useCallback(() => {
+    const target = matchedLocalPath || activeUrl
+    if (!target) return
+    if (matchedLocalPath && onOpenLocalFile) {
+      onOpenLocalFile(matchedLocalPath)
+      return
+    }
+    reportFileService.openExternalUrl(target).catch(() => {})
+  }, [matchedLocalPath, activeUrl, onOpenLocalFile])
+
+  const renderFallbackActions = useCallback(
+    () => (
+      <Space wrap>
+        {matchedLocalPath && (
+          <Button
+            size="small"
+            icon={<FolderOpenOutlined />}
+            onClick={() =>
+              onOpenLocalFile
+                ? onOpenLocalFile(matchedLocalPath)
+                : reportFileService.openLocalFile(matchedLocalPath)
+            }
+          >
+            用系统默认程序打开
+          </Button>
+        )}
+        {activeUrl && (
+          <Button
+            size="small"
+            icon={<ExportOutlined />}
+            onClick={handleOpenExternal}
+          >
+            在浏览器中打开
+          </Button>
+        )}
+        {report && onDownloadReport && (
+          <Button
+            size="small"
+            icon={<DownloadOutlined />}
+            loading={isDownloading}
+            onClick={() => onDownloadReport(report)}
+          >
+            下载归档至电脑
+          </Button>
+        )}
+      </Space>
+    ),
+    [matchedLocalPath, activeUrl, report, isDownloading, onDownloadReport, onOpenLocalFile, handleOpenExternal]
+  )
 
   // 生成防拍摄安全动态盲水印
   const watermarkText = useMemo(() => {
@@ -286,7 +515,7 @@ export const MedicalReportPreviewModal: React.FC<MedicalReportPreviewModalProps>
                   setImageRotation(0)
                 }}
                 options={fileUrls.map((url, idx) => {
-                  const ext = url.split('?')[0].split('.').pop()?.toUpperCase() || '文件'
+                  const ext = extractFileExtensionLabel(url)
                   return {
                     value: idx,
                     label: `第 ${idx + 1}/${fileUrls.length} 份 (${ext})`,
@@ -322,8 +551,7 @@ export const MedicalReportPreviewModal: React.FC<MedicalReportPreviewModalProps>
               }}
             >
               {fileUrls.map((url, idx) => {
-                const clean = url.split('?')[0]
-                const ext = clean.split('.').pop()?.toUpperCase() || '文件'
+                const ext = extractFileExtensionLabel(url)
                 const isPdf = ext === 'PDF'
                 const isActive = idx === activeUrlIndex
 
@@ -372,27 +600,41 @@ export const MedicalReportPreviewModal: React.FC<MedicalReportPreviewModalProps>
           content={watermarkText}
           gap={[100, 100]}
           font={{ color: 'rgba(0, 0, 0, 0.11)', fontSize: 14 }}
-          style={{ height: '100%', width: '100%' }}
+          style={{
+            flex: 1,
+            minHeight: 0,
+            width: '100%',
+            display: 'flex',
+            flexDirection: 'column',
+          }}
         >
           <div
-            style={{ height: '100%', width: '100%', position: 'relative' }}
+            style={{
+              flex: 1,
+              minHeight: 0,
+              height: '100%',
+              width: '100%',
+              position: 'relative',
+            }}
             onContextMenu={e => e.preventDefault()}
           >
             {fileUrls.length === 0 ? (
               <div style={{ height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#fff' }}>
                 <Empty description="该体检报告记录未包含有效报告原件文件" />
               </div>
-            ) : isPdfFile ? (
-              // 1. PDF 报告：通过 Mozilla PDF.js 内存解析渲染，无任何跨域或 WebView2 iframe 限制
+            ) : isPdfFile || probeState.status === 'pdf' ? (
+              // 1. PDF 报告：通过 Mozilla PDF.js 内存解析渲染，支持无后缀魔数探测与本地已归档原件
               <div style={{ height: '100%', width: '100%', background: '#525659' }}>
                 <PdfViewer
-                  fileUrl={activeUrl}
-                  watermarkText={watermarkText}
+                  fileUrl={probeState.status === 'pdf' ? undefined : activePreviewSource}
+                  fileData={probeState.status === 'pdf' ? probeState.pdfBytes : undefined}
+                  title="体检报告阅读器"
+                  fallbackActions={renderFallbackActions()}
                   height="100%"
                 />
               </div>
-            ) : isImageFile ? (
-              // 2. 图片报告/化验单照片：提供无极放大、缩小、旋转与纯内存平移阅读工具条
+            ) : isImageFile || probeState.status === 'image' ? (
+              // 2. 图片报告/化验单照片：提供无极放大、缩小、旋转及后端二进制代理兜底
               <div style={{ display: 'flex', flexDirection: 'column', height: '100%', background: '#262626' }}>
                 <div
                   style={{
@@ -456,6 +698,7 @@ export const MedicalReportPreviewModal: React.FC<MedicalReportPreviewModalProps>
                 <div
                   style={{
                     flex: 1,
+                    minHeight: 0,
                     overflow: 'auto',
                     display: 'flex',
                     alignItems: 'center',
@@ -463,32 +706,133 @@ export const MedicalReportPreviewModal: React.FC<MedicalReportPreviewModalProps>
                     padding: 24,
                   }}
                 >
-                  <img
-                    src={activeUrl}
-                    alt="体检报告附件"
-                    draggable={false}
-                    onContextMenu={e => e.preventDefault()}
-                    style={{
-                      maxWidth: '100%',
-                      maxHeight: '100%',
-                      transform: `scale(${imageScale}) rotate(${imageRotation}deg)`,
-                      transition: 'transform 0.2s ease',
-                      boxShadow: '0 4px 20px rgba(0,0,0,0.5)',
-                      borderRadius: 4,
-                      userSelect: 'none',
-                    }}
-                  />
+                  {imageLoading ? (
+                    <Spin tip="正在安全加载图片附件..." />
+                  ) : imageError ? (
+                    <Alert
+                      type="error"
+                      showIcon
+                      message="图片报告加载失败"
+                      description={imageError}
+                      action={
+                        <Space direction="vertical" size={8}>
+                          <Button
+                            size="small"
+                            danger
+                            icon={<ReloadOutlined />}
+                            onClick={() => setReloadSeed(s => s + 1)}
+                          >
+                            重试加载
+                          </Button>
+                          {renderFallbackActions()}
+                        </Space>
+                      }
+                    />
+                  ) : (
+                    (() => {
+                      const imgSrc =
+                        probeState.status === 'image'
+                          ? probeState.imageUrl
+                          : imageBlobUrl ||
+                            (isLocalFileSystemPath(activePreviewSource) ? '' : activePreviewSource)
+                      if (!imgSrc) {
+                        return <Spin tip="正在准备图片资源..." />
+                      }
+                      return (
+                        <img
+                          src={imgSrc}
+                          alt="体检报告附件"
+                          draggable={false}
+                          onContextMenu={e => e.preventDefault()}
+                          onError={handleImageTagError}
+                          style={{
+                            maxWidth: '100%',
+                            maxHeight: '100%',
+                            transform: `scale(${imageScale}) rotate(${imageRotation}deg)`,
+                            transition: 'transform 0.2s ease',
+                            boxShadow: '0 4px 20px rgba(0,0,0,0.5)',
+                            borderRadius: 4,
+                            userSelect: 'none',
+                          }}
+                        />
+                      )
+                    })()
+                  )}
                 </div>
               </div>
+            ) : probeState.status === 'loading' || probeState.status === 'idle' ? (
+              <div
+                style={{
+                  height: '100%',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  background: '#fafafa',
+                }}
+              >
+                <Spin size="large" tip="正在识别并安全加载报告原件..." />
+              </div>
+            ) : probeState.status === 'error' ? (
+              <div
+                style={{
+                  height: '100%',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  padding: 32,
+                  background: '#fff',
+                }}
+              >
+                <Alert
+                  type="error"
+                  showIcon
+                  message="报告原件加载失败"
+                  description={probeState.error}
+                  action={
+                    <Space direction="vertical" size={8}>
+                      <Button
+                        size="small"
+                        danger
+                        icon={<ReloadOutlined />}
+                        onClick={() => setReloadSeed(s => s + 1)}
+                      >
+                        重试加载
+                      </Button>
+                      {renderFallbackActions()}
+                    </Space>
+                  }
+                />
+              </div>
             ) : (
-              // 3. 通用格式内嵌流式预览兜底
-              <div style={{ height: '100%', width: '100%', background: '#fff' }}>
-                <iframe
-                  src={activeUrl}
-                  title="报告附件预览"
-                  width="100%"
-                  height="100%"
-                  style={{ border: 'none' }}
+              // 3. 非 PDF/图片的通用附件：提示并提供系统程序/浏览器打开与本地归档选项（避免 iframe 白屏）
+              <div
+                style={{
+                  height: '100%',
+                  width: '100%',
+                  background: '#fff',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  padding: 32,
+                }}
+              >
+                <Alert
+                  type="info"
+                  showIcon
+                  message="当前附件格式暂不支持内嵌预览"
+                  description="该报告文件不是标准 PDF 或图片格式，您可以直接通过系统默认程序、浏览器查看，或下载归档至本地电脑后打开。"
+                  action={
+                    <Space direction="vertical" size={8}>
+                      <Button
+                        size="small"
+                        icon={<ReloadOutlined />}
+                        onClick={() => setReloadSeed(s => s + 1)}
+                      >
+                        重新识别
+                      </Button>
+                      {renderFallbackActions()}
+                    </Space>
+                  }
                 />
               </div>
             )}

@@ -53,7 +53,7 @@ export { DictService } from './dictService'
 export type { DictItem } from './dictService'
 
 // 体检报告与健管方案本地文件资产管理服务
-export { ReportFileService } from './reportFileService'
+export { ReportFileService, reportFileService } from './reportFileService'
 export type {
   ReportStorageConfig,
   SingleReportFileInfo,

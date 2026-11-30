@@ -1,4 +1,8 @@
 import { invoke } from '@tauri-apps/api/core'
+import { openUrl } from '@tauri-apps/plugin-opener'
+import { isDesktopApp } from './desktopEnv'
+import { API_BASE_URL, STORAGE_KEYS } from '@/utils/constants'
+import { isLocalFileSystemPath, resolveRemoteFileUrl } from '@/utils/helpers'
 
 export interface ReportStorageConfig {
   rootPath: string
@@ -328,20 +332,122 @@ export class ReportFileService {
     }
   }
 
+  private getStoredAuthToken(): string | undefined {
+    try {
+      const token =
+        typeof localStorage !== 'undefined'
+          ? localStorage.getItem(STORAGE_KEYS.AUTH_TOKEN)
+          : null
+      const trimmed = token?.trim()
+      return trimmed || undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  private shouldAttachAuthToken(resolvedUrl: string, apiBaseUrl: string): boolean {
+    if (!/^https?:/i.test(resolvedUrl)) {
+      return false
+    }
+    try {
+      const target = new URL(resolvedUrl)
+      if (/^https?:/i.test(apiBaseUrl)) {
+        return target.origin === new URL(apiBaseUrl).origin
+      }
+      if (typeof window !== 'undefined' && /^https?:/i.test(window.location?.origin || '')) {
+        return target.origin === window.location.origin
+      }
+    } catch {
+      return false
+    }
+    return false
+  }
+
   /**
-   * 15. 读取本地或远程 PDF 文件的二进制数据（彻底解决 WebView2 iframe 拦截与跨域问题）
+   * 15. 读取本地或远程报告/PDF 文件的二进制数据（彻底解决 WebView2 iframe 拦截与跨域问题）
    */
   async getPdfFileBytes(fileUrlOrPath: string): Promise<Uint8Array> {
-    try {
-      const bytes = await invoke<number[]>('get_pdf_file_bytes', {
-        fileUrlOrPath,
+    const trimmedInput = (fileUrlOrPath || '').trim()
+    if (!trimmedInput) {
+      throw new Error('文件地址为空')
+    }
+
+    const authToken = this.getStoredAuthToken()
+
+    if (isDesktopApp()) {
+      const raw = await invoke<ArrayBuffer | Uint8Array | number[]>('get_pdf_file_bytes', {
+        fileUrlOrPath: trimmedInput,
+        authToken,
+        apiBaseUrl: API_BASE_URL,
       })
-      return new Uint8Array(bytes)
-    } catch (error) {
-      console.warn('invoke get_pdf_file_bytes failed, trying fallback fetch:', error)
-      const res = await fetch(fileUrlOrPath)
-      const buf = await res.arrayBuffer()
-      return new Uint8Array(buf)
+      const bytes =
+        raw instanceof ArrayBuffer
+          ? new Uint8Array(raw)
+          : raw instanceof Uint8Array
+            ? raw
+            : new Uint8Array(raw)
+      if (bytes.length === 0) {
+        throw new Error('读取到的文件内容为空')
+      }
+      return bytes
+    }
+
+    if (isLocalFileSystemPath(trimmedInput)) {
+      throw new Error('浏览器预览环境无法直接读取本地磁盘路径，请在桌面客户端中打开')
+    }
+
+    const resolvedUrl = resolveRemoteFileUrl(trimmedInput, API_BASE_URL)
+    const headers: Record<string, string> = {}
+    if (authToken && this.shouldAttachAuthToken(resolvedUrl, API_BASE_URL)) {
+      headers.Authorization = `Bearer ${authToken}`
+    }
+
+    const res = await fetch(resolvedUrl, { headers })
+    if (!res.ok) {
+      throw new Error(`获取文件失败 (HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''})`)
+    }
+
+    const buf = await res.arrayBuffer()
+    const bytes = new Uint8Array(buf)
+    if (bytes.length === 0) {
+      throw new Error('读取到的文件内容为空')
+    }
+    return bytes
+  }
+
+  /**
+   * 16. 读取报告附件（PDF/图片/二进制）的通用字节读取入口
+   */
+  async getReportFileBytes(fileUrlOrPath: string): Promise<Uint8Array> {
+    return this.getPdfFileBytes(fileUrlOrPath)
+  }
+
+  /**
+   * 17. 使用系统默认浏览器或系统关联程序打开报告文件/链接
+   */
+  async openExternalUrl(fileUrlOrPath: string): Promise<void> {
+    const trimmedInput = (fileUrlOrPath || '').trim()
+    if (!trimmedInput) {
+      throw new Error('文件地址为空')
+    }
+
+    if (isLocalFileSystemPath(trimmedInput)) {
+      await this.openLocalFile(trimmedInput)
+      return
+    }
+
+    const resolvedUrl = resolveRemoteFileUrl(trimmedInput, API_BASE_URL)
+    if (isDesktopApp()) {
+      try {
+        await openUrl(resolvedUrl)
+        return
+      } catch {
+        // 回退至 window.open
+      }
+    }
+
+    if (typeof window !== 'undefined') {
+      window.open(resolvedUrl, '_blank', 'noopener,noreferrer')
     }
   }
 }

@@ -31,6 +31,10 @@ export interface PdfViewerProps {
   fileUrl?: string
   /** 外部直接提供的 PDF 二进制数据 */
   fileData?: Uint8Array | null
+  /** 工具栏标题 */
+  title?: string
+  /** 加载失败时的附加操作按钮（如外部打开/下载） */
+  fallbackActions?: React.ReactNode
   /** 合规水印文字（支持多行数组） */
   watermarkText?: string | string[]
   /** 容器自定义高度 */
@@ -58,6 +62,8 @@ const PdfPageItem: React.FC<PageItemProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const renderTaskRef = useRef<any>(null)
   const [pageLoading, setPageLoading] = useState(true)
+  const [pageError, setPageError] = useState<string | null>(null)
+  const [retryToken, setRetryToken] = useState(0)
 
   useEffect(() => {
     let isCancelled = false
@@ -65,15 +71,18 @@ const PdfPageItem: React.FC<PageItemProps> = ({
     const renderPage = async () => {
       try {
         setPageLoading(true)
+        setPageError(null)
         const page: PDFPageProxy = await pdfDoc.getPage(pageNum)
         if (isCancelled || !canvasRef.current) return
 
         const canvas = canvasRef.current
         const context = canvas.getContext('2d', { alpha: false })
-        if (!context) return
+        if (!context) {
+          throw new Error('无法初始化 PDF 画布上下文')
+        }
 
         // 结合当前旋转角度与缩放倍率生成视口
-        const effectiveRotation = (page.rotate + rotation) % 360
+        const effectiveRotation = (((page.rotate || 0) + rotation) % 360 + 360) % 360
         const viewport = page.getViewport({ scale, rotation: effectiveRotation })
 
         // 高清屏支持：按照 devicePixelRatio 缩放 canvas 画布尺寸
@@ -109,9 +118,11 @@ const PdfPageItem: React.FC<PageItemProps> = ({
           setPageLoading(false)
         }
       } catch (err: any) {
-        if (err?.name !== 'RenderingCancelledException') {
-          console.warn(`Render page ${pageNum} error:`, err)
+        if (isCancelled || err?.name === 'RenderingCancelledException') {
+          return
         }
+        setPageError(err?.message || `第 ${pageNum} 页渲染失败`)
+        setPageLoading(false)
       }
     }
 
@@ -127,7 +138,7 @@ const PdfPageItem: React.FC<PageItemProps> = ({
         }
       }
     }
-  }, [pdfDoc, pageNum, scale, rotation])
+  }, [pdfDoc, pageNum, scale, rotation, retryToken])
 
   return (
     <div
@@ -139,6 +150,8 @@ const PdfPageItem: React.FC<PageItemProps> = ({
         overflow: 'hidden',
         background: '#fff',
         display: 'inline-block',
+        minWidth: pageError ? 360 : undefined,
+        minHeight: pageError ? 200 : undefined,
       }}
     >
       {pageLoading && (
@@ -157,6 +170,42 @@ const PdfPageItem: React.FC<PageItemProps> = ({
           }}
         >
           <Spin size="small" />
+        </div>
+      )}
+      {pageError && (
+        <div
+          style={{
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            background: 'rgba(255, 255, 255, 0.96)',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 16,
+            gap: 8,
+            zIndex: 3,
+            textAlign: 'center',
+          }}
+        >
+          <Alert
+            type="warning"
+            showIcon
+            message={`第 ${pageNum} 页渲染失败`}
+            description={pageError}
+            action={
+              <Button
+                size="small"
+                icon={<ReloadOutlined />}
+                onClick={() => setRetryToken(prev => prev + 1)}
+              >
+                重试本页
+              </Button>
+            }
+          />
         </div>
       )}
       <canvas ref={canvasRef} style={{ display: 'block' }} />
@@ -182,6 +231,8 @@ const PdfPageItem: React.FC<PageItemProps> = ({
 export const PdfViewer: React.FC<PdfViewerProps> = ({
   fileUrl,
   fileData,
+  title = 'PDF 阅读器',
+  fallbackActions,
   watermarkText,
   height = '100%',
   className,
@@ -195,14 +246,34 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   const [rotation, setRotation] = useState<number>(0)
 
   const containerRef = useRef<HTMLDivElement | null>(null)
+  const loadSeqRef = useRef(0)
+  const loadingTaskRef = useRef<any>(null)
+  const pdfDocRef = useRef<PDFDocumentProxy | null>(null)
   const reportFileService = ReportFileService.getInstance()
 
   // 加载 PDF 数据并解析
   const loadPdf = useCallback(async () => {
     if (!fileUrl && !fileData) {
+      loadSeqRef.current += 1
+      if (pdfDocRef.current) {
+        pdfDocRef.current.destroy().catch(() => {})
+        pdfDocRef.current = null
+      }
       setPdfDoc(null)
       setNumPages(0)
+      setErrorMsg(null)
       return
+    }
+
+    const seq = ++loadSeqRef.current
+
+    if (loadingTaskRef.current) {
+      try {
+        loadingTaskRef.current.destroy()
+      } catch {
+        // ignore
+      }
+      loadingTaskRef.current = null
     }
 
     try {
@@ -219,30 +290,63 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         return
       }
 
+      if (seq !== loadSeqRef.current) return
+
       if (!bytes || bytes.length === 0) {
         throw new Error('未获取到有效的 PDF 数据流')
       }
 
-      // 创建 PDF.js 加载任务，配置中文字体映射表路径
+      // 拷贝一份独立缓冲区，防止 PDF.js Worker transfer 后导致外部 fileData 被 detach
+      const safeBytes = new Uint8Array(bytes)
+
+      // 创建 PDF.js 加载任务，配置中文字体与标准字体映射表路径
       const loadingTask = pdfjsLib.getDocument({
-        data: bytes,
+        data: safeBytes,
         cMapUrl: '/pdfjs/cmaps/',
         cMapPacked: true,
+        standardFontDataUrl: '/pdfjs/standard_fonts/',
       })
+      loadingTaskRef.current = loadingTask
 
       const doc = await loadingTask.promise
+      if (seq !== loadSeqRef.current) {
+        doc.destroy().catch(() => {})
+        return
+      }
+
+      if (pdfDocRef.current && pdfDocRef.current !== doc) {
+        pdfDocRef.current.destroy().catch(() => {})
+      }
+      pdfDocRef.current = doc
       setPdfDoc(doc)
       setNumPages(doc.numPages)
     } catch (err: any) {
-      console.error('PDF 加载解析失败:', err)
+      if (seq !== loadSeqRef.current) return
       setErrorMsg(err?.message || 'PDF 解析失败，请重试')
     } finally {
-      setLoading(false)
+      if (seq === loadSeqRef.current) {
+        setLoading(false)
+      }
     }
   }, [fileUrl, fileData])
 
   useEffect(() => {
     loadPdf()
+    return () => {
+      loadSeqRef.current += 1
+      if (loadingTaskRef.current) {
+        try {
+          loadingTaskRef.current.destroy()
+        } catch {
+          // ignore
+        }
+        loadingTaskRef.current = null
+      }
+      if (pdfDocRef.current) {
+        pdfDocRef.current.destroy().catch(() => {})
+        pdfDocRef.current = null
+      }
+    }
   }, [loadPdf])
 
   // 缩放操作
@@ -317,14 +421,17 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
               <div>
                 <p style={{ margin: '4px 0' }}>{errorMsg}</p>
                 <p style={{ margin: '4px 0', fontSize: 12, color: '#8c8c8c' }}>
-                  提示：您可以点击下方重新尝试，或直接使用【外跳打开】/【下载发客户】。
+                  提示：您可以点击下方重新尝试，或直接使用【在浏览器中打开】/【下载发客户】。
                 </p>
               </div>
             }
             action={
-              <Button size="small" danger icon={<ReloadOutlined />} onClick={loadPdf}>
-                重试加载
-              </Button>
+              <Space direction="vertical" size={6}>
+                <Button size="small" danger icon={<ReloadOutlined />} onClick={loadPdf}>
+                  重试加载
+                </Button>
+                {fallbackActions}
+              </Space>
             }
           />
         </div>
@@ -376,7 +483,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       >
         <Space size="small">
           <FilePdfOutlined style={{ color: '#ff4d4f', fontSize: 16 }} />
-          <span style={{ fontSize: 13, fontWeight: 500 }}>PDF 方案阅读器</span>
+          <span style={{ fontSize: 13, fontWeight: 500 }}>{title}</span>
           {numPages > 0 && (
             <Tag color="blue" style={{ margin: 0 }}>
               共 {numPages} 页
@@ -463,7 +570,13 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
           content={watermarkText}
           gap={[100, 100]}
           font={{ color: 'rgba(0, 0, 0, 0.12)', fontSize: 14 }}
-          style={{ flex: 1, display: 'flex', flexDirection: 'column', height: '100%' }}
+          style={{
+            flex: 1,
+            display: 'flex',
+            flexDirection: 'column',
+            height: '100%',
+            minHeight: 0,
+          }}
         >
           {content}
         </Watermark>

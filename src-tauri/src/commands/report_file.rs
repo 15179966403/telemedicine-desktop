@@ -2,6 +2,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use tauri::ipc::Response;
 use tauri::{AppHandle, Manager};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1021,47 +1022,151 @@ pub async fn clean_single_scheme_file(
     Ok(true)
 }
 
-/// 15. 读取本地或下载远程 PDF 文件的二进制字节流（彻底规避 WebView2 iframe 限制和跨域 CORS 拦截）
-#[tauri::command]
-pub async fn get_pdf_file_bytes(
-    file_url_or_path: String,
+fn normalize_local_file_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if trimmed.starts_with("file://") {
+        if let Ok(parsed) = url::Url::parse(trimmed) {
+            if let Ok(path) = parsed.to_file_path() {
+                if path.is_file() && path.exists() {
+                    return Some(path);
+                }
+            }
+        }
+        return None;
+    }
+
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.starts_with("//") {
+        return None;
+    }
+
+    let local_path = PathBuf::from(trimmed);
+    if local_path.is_file() && local_path.exists() {
+        Some(local_path)
+    } else {
+        None
+    }
+}
+
+fn resolve_remote_fetch_url(raw: &str, api_base_url: Option<&str>) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("无效的文件路径或链接: (空)".to_string());
+    }
+
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Ok(trimmed.to_string());
+    }
+
+    if trimmed.starts_with("//") {
+        let scheme = api_base_url
+            .and_then(|base| url::Url::parse(base.trim()).ok())
+            .map(|u| u.scheme().to_string())
+            .unwrap_or_else(|| "https".to_string());
+        return Ok(format!("{}:{}", scheme, trimmed));
+    }
+
+    if trimmed.starts_with('/') {
+        if let Some(base) = api_base_url.map(str::trim).filter(|s| !s.is_empty()) {
+            let parsed_base = url::Url::parse(base)
+                .map_err(|e| format!("基础接口地址无效 {}: {}", base, e))?;
+            let joined = parsed_base
+                .join(trimmed)
+                .map_err(|e| format!("拼接相对文件链接失败 {}: {}", trimmed, e))?;
+            return Ok(joined.to_string());
+        }
+    }
+
+    Err(format!("无效的文件路径或链接: {}", trimmed))
+}
+
+fn should_attach_bearer_token(target_url: &str, api_base_url: Option<&str>) -> bool {
+    let Some(base) = api_base_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let (Ok(target), Ok(origin)) = (url::Url::parse(target_url), url::Url::parse(base)) else {
+        return false;
+    };
+    target.scheme() == origin.scheme()
+        && target.host_str() == origin.host_str()
+        && target.port_or_known_default() == origin.port_or_known_default()
+}
+
+pub async fn read_or_fetch_file_bytes(
+    file_url_or_path: &str,
+    auth_token: Option<&str>,
+    api_base_url: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let trimmed = file_url_or_path.trim();
 
     // 1. 如果是本地路径且文件存在，直接从本地读取
-    let local_path = PathBuf::from(trimmed);
-    if local_path.is_file() && local_path.exists() {
-        return tokio::fs::read(&local_path)
+    if let Some(local_path) = normalize_local_file_path(trimmed) {
+        let bytes = tokio::fs::read(&local_path)
             .await
-            .map_err(|e| format!("读取本地 PDF 文件失败: {}", e));
-    }
-
-    // 2. 如果是 HTTP/HTTPS 远程链接，通过 reqwest 后端下载字节流（无视任何跨域与 iframe 限制）
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(60))
-            .build()
-            .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
-
-        let response = client
-            .get(trimmed)
-            .send()
-            .await
-            .map_err(|e| format!("获取远程 PDF 失败: {}", e))?;
-
-        if !response.status().is_success() {
-            return Err(format!("获取 PDF 失败，服务器返回 HTTP {}", response.status()));
+            .map_err(|e| format!("读取本地文件失败: {}", e))?;
+        if bytes.is_empty() {
+            return Err("本地文件内容为空".to_string());
         }
-
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| format!("读取 PDF 数据流失败: {}", e))?;
-
-        return Ok(bytes.to_vec());
+        return Ok(bytes);
     }
 
-    Err(format!("无效的 PDF 文件路径或链接: {}", trimmed))
+    // 2. 如果是远程链接（含相对接口路径），通过 reqwest 后端拉取字节流（无视 CORS 与 WebView2 iframe 限制）
+    let target_url = resolve_remote_fetch_url(trimmed, api_base_url)?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
+
+    let mut request = client.get(&target_url);
+    if let Some(token) = auth_token.map(str::trim).filter(|t| !t.is_empty()) {
+        if should_attach_bearer_token(&target_url, api_base_url) {
+            let auth_value = if token.starts_with("Bearer ") {
+                token.to_string()
+            } else {
+                format!("Bearer {}", token)
+            };
+            request = request.header(reqwest::header::AUTHORIZATION, auth_value);
+        }
+    }
+
+    let response = request
+        .send()
+        .await
+        .map_err(|e| format!("获取远程文件失败: {}", e))?;
+
+    if !response.status().is_success() {
+        return Err(format!("获取文件失败，服务器返回 HTTP {}", response.status()));
+    }
+
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| format!("读取文件数据流失败: {}", e))?;
+
+    if bytes.is_empty() {
+        return Err("获取远程文件内容为空".to_string());
+    }
+
+    Ok(bytes.to_vec())
+}
+
+/// 15. 读取本地或下载远程 PDF / 报告附件文件的原始二进制流（彻底规避 WebView2 iframe 限制、JSON 序列化膨胀和跨域 CORS 拦截）
+#[tauri::command]
+pub async fn get_pdf_file_bytes(
+    file_url_or_path: String,
+    auth_token: Option<String>,
+    api_base_url: Option<String>,
+) -> Result<Response, String> {
+    let bytes = read_or_fetch_file_bytes(
+        &file_url_or_path,
+        auth_token.as_deref(),
+        api_base_url.as_deref(),
+    )
+    .await?;
+    Ok(Response::new(bytes))
 }
 
 
@@ -1091,5 +1196,71 @@ mod memo_library_guard_tests {
         assert!(!is_memo_library_path(&library.join("C001"), Some(&library)));
         // 从未使用过便签照片时没有需要跳过的目录
         assert!(!is_memo_library_path(&library, None));
+    }
+}
+
+#[cfg(test)]
+mod pdf_fetch_tests {
+    use super::{
+        normalize_local_file_path, read_or_fetch_file_bytes, resolve_remote_fetch_url,
+        should_attach_bearer_token,
+    };
+    use tempfile::tempdir;
+
+    #[test]
+    fn resolves_relative_and_protocol_relative_report_urls() {
+        assert_eq!(
+            resolve_remote_fetch_url(
+                "/profile/upload/2026/11/report.pdf",
+                Some("https://admin.lianhaojiankang.com")
+            )
+            .unwrap(),
+            "https://admin.lianhaojiankang.com/profile/upload/2026/11/report.pdf"
+        );
+        assert_eq!(
+            resolve_remote_fetch_url("//cdn.example.com/a.pdf", Some("http://test.example.com"))
+                .unwrap(),
+            "http://cdn.example.com/a.pdf"
+        );
+        assert_eq!(
+            resolve_remote_fetch_url("https://oss.example.com/a.pdf", None).unwrap(),
+            "https://oss.example.com/a.pdf"
+        );
+        assert!(resolve_remote_fetch_url("/profile/upload/a.pdf", None).is_err());
+    }
+
+    #[test]
+    fn attaches_bearer_token_only_to_matching_api_origin() {
+        assert!(should_attach_bearer_token(
+            "https://admin.lianhaojiankang.com/profile/a.pdf",
+            Some("https://admin.lianhaojiankang.com")
+        ));
+        assert!(!should_attach_bearer_token(
+            "https://other-oss.example.com/a.pdf",
+            Some("https://admin.lianhaojiankang.com")
+        ));
+        assert!(!should_attach_bearer_token(
+            "http://admin.lianhaojiankang.com/profile/a.pdf",
+            Some("https://admin.lianhaojiankang.com")
+        ));
+    }
+
+    #[tokio::test]
+    async fn reads_existing_local_pdf_and_file_uri_bytes() {
+        let temp = tempdir().unwrap();
+        let pdf_path = temp.path().join("sample.pdf");
+        std::fs::write(&pdf_path, b"%PDF-1.4\nhello").unwrap();
+
+        let direct = read_or_fetch_file_bytes(&pdf_path.to_string_lossy(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(direct, b"%PDF-1.4\nhello");
+
+        let file_uri = url::Url::from_file_path(&pdf_path).unwrap().to_string();
+        assert!(normalize_local_file_path(&file_uri).is_some());
+        let via_uri = read_or_fetch_file_bytes(&file_uri, None, None)
+            .await
+            .unwrap();
+        assert_eq!(via_uri, b"%PDF-1.4\nhello");
     }
 }

@@ -294,3 +294,204 @@ export async function retry<T>(
     return retry(fn, attempts - 1, delay * 2) // 指数退避
   }
 }
+
+/**
+ * 判断字符串是否为本地文件系统路径
+ */
+export function isLocalFileSystemPath(value: string): boolean {
+  const trimmed = value.trim()
+  if (!trimmed) return false
+  if (/^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith('\\\\')) {
+    return true
+  }
+  return /^\/(Users|home|var|tmp|opt|mnt|Volumes|private)\//.test(trimmed)
+}
+
+/**
+ * 规范化体检报告 fileUrls（兼容数组、逗号拼接字符串、嵌套逗号字符串数组与 data URL）
+ */
+export function normalizeReportFileUrls(fileUrls: unknown): string[] {
+  if (!fileUrls) return []
+
+  const rawItems = Array.isArray(fileUrls)
+    ? fileUrls
+    : typeof fileUrls === 'string'
+      ? [fileUrls]
+      : []
+
+  const normalized: string[] = []
+  const seen = new Set<string>()
+
+  for (const item of rawItems) {
+    if (typeof item !== 'string') continue
+    const trimmed = item.trim()
+    if (!trimmed) continue
+
+    const parts = /^data:/i.test(trimmed)
+      ? [trimmed]
+      : trimmed
+          .split(',')
+          .map(part => part.trim())
+          .filter(Boolean)
+
+    for (const part of parts) {
+      if (!seen.has(part)) {
+        seen.add(part)
+        normalized.push(part)
+      }
+    }
+  }
+
+  return normalized
+}
+
+/**
+ * 解析远程文件 URL（将相对 API 路径解析为完整 HTTP(S) 地址，保留完整 URL 与本地路径）
+ */
+export function resolveRemoteFileUrl(rawUrl: string, apiBaseUrl?: string): string {
+  const trimmed = (rawUrl || '').trim()
+  if (!trimmed) return ''
+
+  if (/^(https?:|blob:|data:|file:)/i.test(trimmed)) {
+    return trimmed
+  }
+
+  if (trimmed.startsWith('//')) {
+    return `https:${trimmed}`
+  }
+
+  if (isLocalFileSystemPath(trimmed)) {
+    return trimmed
+  }
+
+  const trimmedBase = (apiBaseUrl || '').trim()
+  const base =
+    /^https?:/i.test(trimmedBase)
+      ? trimmedBase
+      : typeof window !== 'undefined' && /^https?:/i.test(window.location?.origin || '')
+        ? window.location.origin
+        : ''
+
+  if (!base) {
+    return trimmed
+  }
+
+  try {
+    const resolvedBase = trimmed.startsWith('/')
+      ? base
+      : base.endsWith('/')
+        ? base
+        : `${base}/`
+    return new URL(trimmed, resolvedBase).toString()
+  } catch {
+    return trimmed
+  }
+}
+
+/**
+ * 根据 URL 后缀推测图片 MIME 类型
+ */
+export function guessImageMimeFromUrl(url: string): string {
+  const cleanUrl = (url || '').split('#')[0].split('?')[0].toLowerCase()
+  if (cleanUrl.endsWith('.png')) return 'image/png'
+  if (cleanUrl.endsWith('.jpg') || cleanUrl.endsWith('.jpeg')) return 'image/jpeg'
+  if (cleanUrl.endsWith('.gif')) return 'image/gif'
+  if (cleanUrl.endsWith('.webp')) return 'image/webp'
+  if (cleanUrl.endsWith('.bmp')) return 'image/bmp'
+  if (cleanUrl.endsWith('.svg')) return 'image/svg+xml'
+  return 'application/octet-stream'
+}
+
+/**
+ * 根据文件头魔数识别二进制文件类型（支持无后缀或动态下载接口返回的内容）
+ */
+export function detectBinaryFileKind(
+  bytes: Uint8Array
+): { kind: 'pdf' | 'image' | 'unknown'; mimeType?: string } {
+  if (!bytes || bytes.length < 4) {
+    return { kind: 'unknown' }
+  }
+
+  // 检查 %PDF- 魔数（允许前导 UTF-8 BOM 或空白字符）
+  let offset = 0
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    offset = 3
+  }
+  while (offset < Math.min(bytes.length, 64) && bytes[offset] <= 0x20) {
+    offset += 1
+  }
+  if (
+    offset + 5 <= bytes.length &&
+    bytes[offset] === 0x25 &&
+    bytes[offset + 1] === 0x50 &&
+    bytes[offset + 2] === 0x44 &&
+    bytes[offset + 3] === 0x46 &&
+    bytes[offset + 4] === 0x2d
+  ) {
+    return { kind: 'pdf', mimeType: 'application/pdf' }
+  }
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return { kind: 'image', mimeType: 'image/png' }
+  }
+
+  // JPEG: FF D8 FF
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return { kind: 'image', mimeType: 'image/jpeg' }
+  }
+
+  // GIF: GIF87a / GIF89a
+  if (
+    bytes.length >= 6 &&
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    return { kind: 'image', mimeType: 'image/gif' }
+  }
+
+  // WEBP: RIFF....WEBP
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return { kind: 'image', mimeType: 'image/webp' }
+  }
+
+  // BMP: BM
+  if (bytes[0] === 0x42 && bytes[1] === 0x4d) {
+    return { kind: 'image', mimeType: 'image/bmp' }
+  }
+
+  // SVG: <svg or <?xml ... <svg
+  const headText = new TextDecoder('utf-8', { fatal: false })
+    .decode(bytes.subarray(offset, Math.min(bytes.length, offset + 256)))
+    .trimStart()
+    .toLowerCase()
+  if (headText.startsWith('<svg') || (headText.startsWith('<?xml') && headText.includes('<svg'))) {
+    return { kind: 'image', mimeType: 'image/svg+xml' }
+  }
+
+  return { kind: 'unknown' }
+}

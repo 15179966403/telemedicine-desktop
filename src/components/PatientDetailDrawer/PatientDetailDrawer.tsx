@@ -51,7 +51,16 @@ import { ReportStorageSettingModal } from '@/components/ReportStorageSettingModa
 import { QuestionnaireDetailModal } from '@/components/QuestionnaireDetailModal'
 import { EditHealthSchemeModal, HealthSchemePreviewModal } from '@/components/HealthScheme'
 import { resolveCustomerDisplayName } from '@/components/AppointmentModal/AppointmentModal'
-import { downloadFile, buildHealthSchemeFileName } from '@/utils/helpers'
+import { API_BASE_URL } from '@/utils/constants'
+import {
+  downloadFile,
+  buildHealthSchemeFileName,
+  normalizeReportFileUrls,
+  resolveRemoteFileUrl,
+} from '@/utils/helpers'
+
+const resolveReportAttachmentUrls = (fileUrls: unknown): string[] =>
+  normalizeReportFileUrls(fileUrls).map(url => resolveRemoteFileUrl(url, API_BASE_URL))
 
 const { Title, Text } = Typography
 
@@ -161,7 +170,7 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
             reportId: rawId,
             reportDate: r.reportTime || r.uploadTime || r.createTime,
             medicalOrg: r.medicalOrg,
-            fileUrls: Array.isArray(r.fileUrls) ? r.fileUrls : [],
+            fileUrls: resolveReportAttachmentUrls(r.fileUrls),
             remoteUpdateTime: r.updateTime || r.uploadTime || r.createTime,
           })
           newMap[key] = st
@@ -553,7 +562,7 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
       message.warning('缺少报告编号')
       return
     }
-    const urls = Array.isArray(record.fileUrls) ? record.fileUrls : []
+    const urls = resolveReportAttachmentUrls(record.fileUrls)
     if (urls.length === 0) {
       message.info('该报告暂无源附件文件')
       return
@@ -621,7 +630,7 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
           reportId: rawId,
           reportDate: record.reportTime || record.uploadTime || record.createTime,
           medicalOrg: record.medicalOrg,
-          fileUrls: Array.isArray(record.fileUrls) ? record.fileUrls : [],
+          fileUrls: resolveReportAttachmentUrls(record.fileUrls),
           remoteUpdateTime: record.updateTime || record.uploadTime || record.createTime,
         })
         setReportStatusMap(prev => ({ ...prev, [key]: status }))
@@ -669,7 +678,7 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
         reportId: rawId,
         reportDate: record.reportTime || record.uploadTime || record.createTime,
         medicalOrg: record.medicalOrg,
-        fileUrls: Array.isArray(record.fileUrls) ? record.fileUrls : [],
+        fileUrls: resolveReportAttachmentUrls(record.fileUrls),
       })
       message.success('已删除该份报告在电脑上的本地文件')
       // 刷新本地状态
@@ -680,7 +689,7 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
         reportId: rawId,
         reportDate: record.reportTime || record.uploadTime || record.createTime,
         medicalOrg: record.medicalOrg,
-        fileUrls: Array.isArray(record.fileUrls) ? record.fileUrls : [],
+        fileUrls: resolveReportAttachmentUrls(record.fileUrls),
         remoteUpdateTime: record.updateTime || record.uploadTime || record.createTime,
       })
       setReportStatusMap(prev => ({ ...prev, [key]: updatedStatus }))
@@ -719,7 +728,7 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
 
   // 打开体检报告安全在线预览
   const handleOpenReportPreview = (record: MedicalReport) => {
-    const urls = Array.isArray(record.fileUrls) ? record.fileUrls : []
+    const urls = resolveReportAttachmentUrls(record.fileUrls)
     if (urls.length === 0) {
       message.info('该报告暂无源附件文件')
       return
@@ -1065,7 +1074,7 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                         key: 'fileCount',
                         width: 110,
                         render: (_: any, record: MedicalReport) => {
-                          const urls = Array.isArray(record.fileUrls) ? record.fileUrls : []
+                          const urls = resolveReportAttachmentUrls(record.fileUrls)
                           if (urls.length === 0) {
                             return <Tag color="default">无附件</Tag>
                           }
@@ -1154,7 +1163,7 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                         fixed: 'right' as const,
                         render: (_: any, record: MedicalReport) => {
                           const repId = record.reportId ?? record.id
-                          const fileCount = Array.isArray(record.fileUrls) ? record.fileUrls.length : 0
+                          const fileCount = resolveReportAttachmentUrls(record.fileUrls).length
                           const status = reportStatusMap[String(repId)]
                           const isDownloading = downloadingReportId === repId
                           const isReady = status?.allDownloaded
@@ -1678,6 +1687,18 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
         }}
         onDownloadReport={handleDownloadReport}
         onOpenReportFolder={handleOpenReportFolder}
+        onOpenLocalFile={localPath => {
+          reportFileService.openLocalFile(localPath).catch(err => {
+            message.error(`打开本地报告失败: ${err?.message || err}`)
+          })
+        }}
+        reportStatus={
+          selectedReportForPreview
+            ? reportStatusMap[
+                String(selectedReportForPreview.reportId ?? selectedReportForPreview.id)
+              ] || null
+            : null
+        }
         isDownloading={Boolean(
           selectedReportForPreview &&
             downloadingReportId ===
