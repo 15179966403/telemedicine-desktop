@@ -76,7 +76,7 @@ ${JSON.stringify(patientProfile, null, 2)}
       ? `【过往对话累积与医疗摘要】:\n${rollingSummary}\n`
       : ''
 
-    const systemPromptContent = `你是由 DeepSeek-4.1-flash 强力驱动的“医生个人智能助理（Person Agent）”。
+    const systemPromptContent = `你是由 DeepSeek-Flash 强力驱动的“医生个人智能助理（Person Agent）”。
 你的服务对象是一名执业医生或健康管理师，你正在辅助医生针对具体某一位客户进行全面的健康管理、病情评估、体检报告深度解读与随访方案拟定。
 
 ${patientInfo}
@@ -109,6 +109,9 @@ ${summarySection}
               ? JSON.parse(msg.tool_calls)
               : msg.tool_calls
           } catch {}
+          if (msg.reasoning_content) {
+            item.reasoning_content = msg.reasoning_content
+          }
         }
         if (msg.role === 'tool' && msg.tool_call_id) {
           item.tool_call_id = msg.tool_call_id

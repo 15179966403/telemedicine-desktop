@@ -109,3 +109,59 @@ export interface AIConfigStatusDto {
   /** API Key 在本机的保护方式。读不到配置时没有这个字段。 */
   key_protection?: 'windows_dpapi' | 'obfuscated' | 'browser_storage'
 }
+
+export type ReportOcrStatus = 'pending' | 'partial' | 'completed' | 'failed'
+export type AttachmentOcrStatus = 'pending' | 'completed' | 'failed'
+
+export interface ReportAiRecord {
+  report_id: string
+  patient_id: string
+  report_name?: string | null
+  report_time?: string | null
+  medical_org?: string | null
+  ocr_combined_text?: string | null
+  ocr_status: ReportOcrStatus
+  ocr_updated_at?: string | null
+  custom_prompt?: string | null
+  interpretation_text?: string | null
+  reasoning_content?: string | null
+  interpretation_model?: string | null
+  interpretation_updated_at?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface ReportOcrAttachment {
+  id: string
+  report_id: string
+  patient_id: string
+  attachment_index: number
+  file_url: string
+  file_name?: string | null
+  status: AttachmentOcrStatus
+  ocr_text?: string | null
+  page_count: number
+  error_message?: string | null
+  updated_at: string
+}
+
+export interface ReportAiDetail {
+  record: ReportAiRecord | null
+  attachments: ReportOcrAttachment[]
+}
+
+export interface SaveReportAiRecordInput {
+  report_id: string
+  patient_id: string
+  report_name?: string | null
+  report_time?: string | null
+  medical_org?: string | null
+  ocr_combined_text?: string | null
+  ocr_status?: ReportOcrStatus | null
+  ocr_updated_at?: string | null
+  custom_prompt?: string | null
+  interpretation_text?: string | null
+  reasoning_content?: string | null
+  interpretation_model?: string | null
+  interpretation_updated_at?: string | null
+}

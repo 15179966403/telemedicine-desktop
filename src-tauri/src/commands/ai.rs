@@ -5,7 +5,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use futures_util::StreamExt;
 use crate::database::dao::AiDao;
-use crate::models::{AiSession, AiMessage, AiIdempotencyRecord, AiToolAuditRecord};
+use crate::models::{
+    AiIdempotencyRecord, AiMessage, AiSession, AiToolAuditRecord, ReportAiDetail, ReportAiRecord,
+    ReportOcrAttachment, SaveReportAiRecordInput, SaveReportOcrAttachmentInput,
+};
 use crate::utils::secret_store::{
     current_key_protection, is_dpapi_protected, protect_secret, unprotect_secret, KeyProtection,
 };
@@ -36,6 +39,18 @@ pub struct StreamChatRequest {
     pub tools: Option<Vec<serde_json::Value>>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
+    pub thinking: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OcrAttachmentRequest {
+    pub report_id: String,
+    pub patient_id: String,
+    pub attachment_index: i32,
+    pub file_url: String,
+    pub purpose: Option<String>,
+    pub auth_token: Option<String>,
+    pub api_base_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -56,7 +71,27 @@ pub const BASE_URL_SETTING: &str = "deepseek_base_url";
 pub const MODEL_SETTING: &str = "deepseek_model";
 
 pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com/v1";
-pub const DEFAULT_MODEL: &str = "deepseek-chat";
+pub const DEFAULT_MODEL: &str = "deepseek-flash";
+const MAX_OCR_FILE_BYTES: usize = 100 * 1024 * 1024; // 100 MiB (DeepSeek OCR API 限制)
+
+pub fn normalize_model_name(model: &str) -> String {
+    let trimmed = model.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "" | "deepseek-chat" | "deepseek-reasoner" | "deepseek-4.1-flash" => {
+            DEFAULT_MODEL.to_string()
+        }
+        _ => trimmed.to_string(),
+    }
+}
+
+pub fn build_ocr_endpoint(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.to_ascii_lowercase().ends_with("/v1") {
+        format!("{}/tools/ocr", trimmed)
+    } else {
+        format!("{}/v1/tools/ocr", trimmed)
+    }
+}
 
 /// 给医生看的错误信息里，接口原始返回最多保留这么多字符
 const MAX_ERROR_PREVIEW_CHARS: usize = 300;
@@ -99,7 +134,7 @@ fn validate_model(model: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("模型名称不能为空".to_string());
     }
-    Ok(trimmed.to_string())
+    Ok(normalize_model_name(trimmed))
 }
 
 /// 读取已保存的 API Key 明文。
@@ -142,10 +177,12 @@ fn read_config_status(dao: &AiDao) -> Result<AIConfigStatusDto, String> {
         .get_setting(BASE_URL_SETTING)
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
-    let model = dao
-        .get_setting(MODEL_SETTING)
-        .map_err(|e| e.to_string())?
-        .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+    let model = normalize_model_name(
+        &dao
+            .get_setting(MODEL_SETTING)
+            .map_err(|e| e.to_string())?
+            .unwrap_or_else(|| DEFAULT_MODEL.to_string()),
+    );
 
     Ok(AIConfigStatusDto {
         has_configured: has_key,
@@ -307,7 +344,10 @@ pub async fn ai_chat_stream(app: AppHandle, request: StreamChatRequest) -> Resul
     let ai_dao = AiDao::try_new()?;
     let api_key = load_api_key(&ai_dao)?;
     let request_id = request.request_id.clone();
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败: {}", e))?;
 
     let (base_url, model) = resolve_endpoint(&ai_dao, None, None)?;
     let endpoint = format!("{}/chat/completions", base_url);
@@ -329,6 +369,9 @@ pub async fn ai_chat_stream(app: AppHandle, request: StreamChatRequest) -> Resul
     }
     if let Some(tokens) = request.max_tokens {
         body["max_tokens"] = serde_json::json!(tokens);
+    }
+    if let Some(thinking) = request.thinking {
+        body["thinking"] = thinking;
     }
 
     // 设置 Abort Channel
@@ -357,6 +400,57 @@ pub async fn ai_chat_stream(app: AppHandle, request: StreamChatRequest) -> Resul
             );
         };
 
+        let emit_sse_line = |line: &str| -> bool {
+            if !line.starts_with("data:") {
+                return false;
+            }
+            let json_str = line.trim_start_matches("data:").trim();
+            if json_str == "[DONE]" {
+                let _ = app_handle.emit(
+                    "ai:chunk",
+                    StreamChunkPayload {
+                        request_id: req_id_clone.clone(),
+                        delta_content: None,
+                        delta_reasoning: None,
+                        tool_calls: None,
+                        done: true,
+                        error: None,
+                    },
+                );
+                return true;
+            }
+
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json_str) {
+                if let Some(choices) = parsed.get("choices").and_then(|c| c.as_array()) {
+                    if let Some(first) = choices.get(0) {
+                        let delta = first.get("delta");
+                        let content = delta
+                            .and_then(|d| d.get("content"))
+                            .and_then(|c| c.as_str())
+                            .map(|s| s.to_string());
+                        let reasoning = delta
+                            .and_then(|d| d.get("reasoning_content"))
+                            .and_then(|c| c.as_str())
+                            .map(|s| s.to_string());
+                        let tools = delta.and_then(|d| d.get("tool_calls")).cloned();
+
+                        let _ = app_handle.emit(
+                            "ai:chunk",
+                            StreamChunkPayload {
+                                request_id: req_id_clone.clone(),
+                                delta_content: content,
+                                delta_reasoning: reasoning,
+                                tool_calls: tools,
+                                done: false,
+                                error: None,
+                            },
+                        );
+                    }
+                }
+            }
+            false
+        };
+
         let response = match client
             .post(&endpoint)
             .header("Authorization", format!("Bearer {}", api_key))
@@ -368,6 +462,8 @@ pub async fn ai_chat_stream(app: AppHandle, request: StreamChatRequest) -> Resul
             Ok(resp) => resp,
             Err(e) => {
                 emit_error(&format!("网络请求失败: {}", e));
+                let mut map = get_abort_map().lock().unwrap();
+                map.remove(&req_id_clone);
                 return;
             }
         };
@@ -375,72 +471,42 @@ pub async fn ai_chat_stream(app: AppHandle, request: StreamChatRequest) -> Resul
         if !response.status().is_success() {
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
-            emit_error(&format!("API 返回错误 (HTTP {}): {}", status, text));
+            emit_error(&format!(
+                "API 返回错误 (HTTP {}): {}",
+                status,
+                error_preview(&text)
+            ));
+            let mut map = get_abort_map().lock().unwrap();
+            map.remove(&req_id_clone);
             return;
         }
 
         let mut stream = response.bytes_stream();
-        let mut buffer = String::new();
+        // 按字节缓存并在换行处切分，避免多字节中文 UTF-8 字符跨越网络分片时丢字
+        let mut byte_buf: Vec<u8> = Vec::new();
 
         loop {
             tokio::select! {
                 _ = &mut abort_rx => {
-                    // 收到前端中止信号
-                    let _ = app_handle.emit("ai:chunk", StreamChunkPayload {
-                        request_id: req_id_clone.clone(),
-                        delta_content: None,
-                        delta_reasoning: None,
-                        tool_calls: None,
-                        done: true,
-                        error: Some("已中止生成".to_string()),
-                    });
+                    emit_error("已中止生成");
                     break;
                 }
                 chunk_opt = stream.next() => {
                     match chunk_opt {
                         Some(Ok(bytes)) => {
-                            if let Ok(text) = std::str::from_utf8(&bytes) {
-                                buffer.push_str(text);
+                            byte_buf.extend_from_slice(&bytes);
 
-                                while let Some(pos) = buffer.find('\n') {
-                                    let line = buffer[..pos].trim().to_string();
-                                    buffer = buffer[pos + 1..].to_string();
-
-                                    if line.starts_fmt(&"data:") || line.starts_with("data: ") {
-                                        let json_str = line.trim_start_matches("data:").trim();
-                                        if json_str == "[DONE]" {
-                                            let _ = app_handle.emit("ai:chunk", StreamChunkPayload {
-                                                request_id: req_id_clone.clone(),
-                                                delta_content: None,
-                                                delta_reasoning: None,
-                                                tool_calls: None,
-                                                done: true,
-                                                error: None,
-                                            });
-                                            return;
-                                        }
-
-                                        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json_str) {
-                                            if let Some(choices) = parsed.get("choices").and_then(|c| c.as_array()) {
-                                                if let Some(first) = choices.get(0) {
-                                                    let delta = first.get("delta");
-                                                    let content = delta.and_then(|d| d.get("content")).and_then(|c| c.as_str()).map(|s| s.to_string());
-                                                    let reasoning = delta.and_then(|d| d.get("reasoning_content")).and_then(|c| c.as_str()).map(|s| s.to_string());
-                                                    let tools = delta.and_then(|d| d.get("tool_calls")).cloned();
-
-                                                    let _ = app_handle.emit("ai:chunk", StreamChunkPayload {
-                                                        request_id: req_id_clone.clone(),
-                                                        delta_content: content,
-                                                        delta_reasoning: reasoning,
-                                                        tool_calls: tools,
-                                                        done: false,
-                                                        error: None,
-                                                    });
-                                                }
-                                            }
-                                        }
-                                    }
+                            let mut finished = false;
+                            while let Some(pos) = byte_buf.iter().position(|&b| b == b'\n') {
+                                let line_bytes: Vec<u8> = byte_buf.drain(..=pos).collect();
+                                let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
+                                if emit_sse_line(&line) {
+                                    finished = true;
+                                    break;
                                 }
+                            }
+                            if finished {
+                                break;
                             }
                         }
                         Some(Err(e)) => {
@@ -448,7 +514,12 @@ pub async fn ai_chat_stream(app: AppHandle, request: StreamChatRequest) -> Resul
                             break;
                         }
                         None => {
-                            // 流正常结束
+                            if !byte_buf.is_empty() {
+                                let tail = String::from_utf8_lossy(&byte_buf).trim().to_string();
+                                if emit_sse_line(&tail) {
+                                    break;
+                                }
+                            }
                             let _ = app_handle.emit("ai:chunk", StreamChunkPayload {
                                 request_id: req_id_clone.clone(),
                                 delta_content: None,
@@ -464,21 +535,12 @@ pub async fn ai_chat_stream(app: AppHandle, request: StreamChatRequest) -> Resul
             }
         }
 
-        // 移除 abort sender
+        // 所有退出路径统一清理 abort sender
         let mut map = get_abort_map().lock().unwrap();
         map.remove(&req_id_clone);
     });
 
     Ok(())
-}
-
-trait StartsFmt {
-    fn starts_fmt(&self, pat: &str) -> bool;
-}
-impl StartsFmt for String {
-    fn starts_fmt(&self, pat: &str) -> bool {
-        self.starts_with(pat)
-    }
 }
 
 #[tauri::command]
@@ -571,6 +633,292 @@ pub async fn ai_get_tool_audits(session_id: String, limit: Option<i64>) -> Resul
     dao.get_tool_audits(&session_id, limit.unwrap_or(20)).map_err(|e| e.to_string())
 }
 
+// -------------------------------------------------------------
+// 体检报告 DeepSeek OCR 识别与解读本地存储 Commands
+// -------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct DeepSeekOcrPage {
+    index: usize,
+    text: String,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeepSeekOcrResponse {
+    #[serde(default)]
+    page_count: Option<usize>,
+    #[serde(default)]
+    pages: Vec<DeepSeekOcrPage>,
+}
+
+pub fn infer_ocr_file_meta(
+    file_url: &str,
+    bytes: &[u8],
+    attachment_index: i32,
+) -> (String, &'static str) {
+    let (magic_ext, magic_mime) = if bytes.starts_with(b"%PDF-")
+        || (bytes.len() >= 8 && bytes[..64.min(bytes.len())].windows(5).any(|w| w == b"%PDF-"))
+    {
+        ("pdf", "application/pdf")
+    } else if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        ("png", "image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        ("jpg", "image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        ("gif", "image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        ("webp", "image/webp")
+    } else if bytes.starts_with(b"BM") {
+        ("bmp", "image/bmp")
+    } else if bytes.starts_with(b"II*\x00") || bytes.starts_with(b"MM\x00*") {
+        ("tiff", "image/tiff")
+    } else {
+        ("", "application/octet-stream")
+    };
+
+    let clean_name = file_url
+        .split('#')
+        .next()
+        .unwrap_or(file_url)
+        .split('?')
+        .next()
+        .unwrap_or(file_url)
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim();
+
+    if !clean_name.is_empty() && clean_name.contains('.') {
+        let lower = clean_name.to_ascii_lowercase();
+        let mime = if !magic_ext.is_empty() {
+            magic_mime
+        } else if lower.ends_with(".pdf") {
+            "application/pdf"
+        } else if lower.ends_with(".png") {
+            "image/png"
+        } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+            "image/jpeg"
+        } else if lower.ends_with(".webp") {
+            "image/webp"
+        } else if lower.ends_with(".gif") {
+            "image/gif"
+        } else if lower.ends_with(".bmp") {
+            "image/bmp"
+        } else if lower.ends_with(".tif") || lower.ends_with(".tiff") {
+            "image/tiff"
+        } else {
+            "application/octet-stream"
+        };
+        return (clean_name.to_string(), mime);
+    }
+
+    let ext = if magic_ext.is_empty() { "bin" } else { magic_ext };
+    (format!("attachment_{}.{}", attachment_index + 1, ext), magic_mime)
+}
+
+pub fn parse_ocr_response_text(raw_body: &str) -> Result<(String, i32), String> {
+    let trimmed = raw_body.trim();
+    if trimmed.is_empty() {
+        return Err("OCR 接口返回空响应".to_string());
+    }
+
+    let parsed: DeepSeekOcrResponse = serde_json::from_str(trimmed)
+        .map_err(|e| format!("解析 OCR 响应失败: {} ({})", e, error_preview(trimmed)))?;
+
+    let mut pages = parsed.pages;
+    pages.sort_by_key(|p| p.index);
+
+    if pages.is_empty() {
+        return Err("OCR 未识别到任何页面内容".to_string());
+    }
+
+    let page_count = parsed.page_count.unwrap_or(pages.len()) as i32;
+    let combined = if pages.len() == 1 {
+        pages[0].text.trim().to_string()
+    } else {
+        pages
+            .iter()
+            .filter_map(|p| {
+                let txt = p.text.trim();
+                if txt.is_empty() {
+                    None
+                } else {
+                    let suffix = if p.finish_reason.as_deref() == Some("length") {
+                        "\n[提示：该页识别输出达到长度上限]"
+                    } else {
+                        ""
+                    };
+                    Some(format!("--- 第 {} 页 ---\n{}{}", p.index + 1, txt, suffix))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+
+    if combined.trim().is_empty() {
+        return Err("OCR 识别结果为空，请确认附件画面清晰".to_string());
+    }
+
+    Ok((combined, page_count))
+}
+
+#[tauri::command]
+pub async fn ai_get_report_ai_detail(report_id: String) -> Result<ReportAiDetail, String> {
+    let dao = AiDao::try_new()?;
+    dao.get_report_ai_detail(&report_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn ai_list_report_ai_summaries(patient_id: String) -> Result<Vec<ReportAiRecord>, String> {
+    let dao = AiDao::try_new()?;
+    dao.list_report_ai_summaries(&patient_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn ai_reconcile_report_attachments(
+    report_id: String,
+    patient_id: String,
+    file_urls: Vec<String>,
+) -> Result<ReportAiDetail, String> {
+    let dao = AiDao::try_new()?;
+    dao.reconcile_report_attachments(&report_id, &patient_id, &file_urls)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn ai_save_report_ai_record(input: SaveReportAiRecordInput) -> Result<ReportAiRecord, String> {
+    let dao = AiDao::try_new()?;
+    dao.upsert_report_ai_record(&input).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn ai_ocr_report_attachment(
+    request: OcrAttachmentRequest,
+) -> Result<ReportOcrAttachment, String> {
+    let dao = AiDao::try_new()?;
+    let api_key = load_api_key(&dao)?;
+    let (base_url, _) = resolve_endpoint(&dao, None, None)?;
+    let ocr_endpoint = build_ocr_endpoint(&base_url);
+    let purpose = request
+        .purpose
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("rich_layout_recognition")
+        .to_string();
+
+    let save_failure = |file_name: Option<String>, err_msg: String| -> Result<ReportOcrAttachment, String> {
+        dao.upsert_report_ocr_attachment(&SaveReportOcrAttachmentInput {
+            report_id: request.report_id.clone(),
+            patient_id: request.patient_id.clone(),
+            attachment_index: request.attachment_index,
+            file_url: request.file_url.clone(),
+            file_name,
+            status: "failed".to_string(),
+            ocr_text: None,
+            page_count: 0,
+            error_message: Some(err_msg),
+        })
+        .map_err(|e| e.to_string())
+    };
+
+    let bytes = match crate::commands::report_file::read_or_fetch_file_bytes(
+        &request.file_url,
+        request.auth_token.as_deref(),
+        request.api_base_url.as_deref(),
+    )
+    .await
+    {
+        Ok(data) => data,
+        Err(err) => return save_failure(None, format!("获取报告附件失败: {}", err)),
+    };
+
+    let (file_name, mime_type) =
+        infer_ocr_file_meta(&request.file_url, &bytes, request.attachment_index);
+
+    if bytes.len() > MAX_OCR_FILE_BYTES {
+        return save_failure(
+            Some(file_name),
+            "报告附件超过 100MB 限制，无法调用 OCR 识别".to_string(),
+        );
+    }
+
+    let client = match reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(200))
+        .build()
+    {
+        Ok(c) => c,
+        Err(err) => return save_failure(Some(file_name), format!("创建 HTTP 客户端失败: {}", err)),
+    };
+
+    let part = match reqwest::multipart::Part::bytes(bytes)
+        .file_name(file_name.clone())
+        .mime_str(mime_type)
+    {
+        Ok(p) => p,
+        Err(err) => return save_failure(Some(file_name), format!("构建上传文件分片失败: {}", err)),
+    };
+
+    // DeepSeek OCR API 要求仅传入 purpose 与 file 两个字段，且将 purpose 放在 file 之前
+    let form = reqwest::multipart::Form::new()
+        .text("purpose", purpose)
+        .part("file", part);
+
+    let response = match client
+        .post(&ocr_endpoint)
+        .header("Authorization", format!("Bearer {}", api_key))
+        .multipart(form)
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            return save_failure(Some(file_name), format!("OCR 网络请求失败: {}", err));
+        }
+    };
+
+    let status = response.status();
+    let raw_text = match response.text().await {
+        Ok(t) => t,
+        Err(err) => {
+            return save_failure(Some(file_name), format!("读取 OCR 响应失败: {}", err));
+        }
+    };
+
+    if !status.is_success() {
+        let code = status.as_u16();
+        let reason = if code == 401 || code == 403 {
+            format!("DeepSeek API Key 无效或无 OCR 权限 (HTTP {})", status)
+        } else if code == 413 {
+            "附件体积超过 DeepSeek OCR 100MB 限制 (HTTP 413)".to_string()
+        } else {
+            format!("OCR 接口返回错误 (HTTP {}): {}", status, error_preview(&raw_text))
+        };
+        return save_failure(Some(file_name), reason);
+    }
+
+    let (recognized_text, page_count) = match parse_ocr_response_text(&raw_text) {
+        Ok(res) => res,
+        Err(err) => return save_failure(Some(file_name), err),
+    };
+
+    dao.upsert_report_ocr_attachment(&SaveReportOcrAttachmentInput {
+        report_id: request.report_id,
+        patient_id: request.patient_id,
+        attachment_index: request.attachment_index,
+        file_url: request.file_url,
+        file_name: Some(file_name),
+        status: "completed".to_string(),
+        ocr_text: Some(recognized_text),
+        page_count,
+        error_message: None,
+    })
+    .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,9 +962,48 @@ mod tests {
     }
 
     #[test]
-    fn model_name_cannot_be_blank() {
-        assert_eq!(validate_model("  deepseek-chat ").unwrap(), "deepseek-chat");
+    fn model_name_cannot_be_blank_and_legacy_names_upgrade_to_deepseek_flash() {
+        assert_eq!(validate_model("  deepseek-flash ").unwrap(), "deepseek-flash");
+        assert_eq!(validate_model("  deepseek-chat ").unwrap(), "deepseek-flash");
+        assert_eq!(validate_model("deepseek-reasoner").unwrap(), "deepseek-flash");
+        assert_eq!(validate_model("deepseek-v4-pro").unwrap(), "deepseek-v4-pro");
         assert!(validate_model("   ").is_err());
+    }
+
+    #[test]
+    fn builds_ocr_endpoint_with_or_without_v1_suffix() {
+        assert_eq!(
+            build_ocr_endpoint("https://api.deepseek.com/v1"),
+            "https://api.deepseek.com/v1/tools/ocr"
+        );
+        assert_eq!(
+            build_ocr_endpoint("https://api.deepseek.com"),
+            "https://api.deepseek.com/v1/tools/ocr"
+        );
+        assert_eq!(
+            build_ocr_endpoint("https://proxy.example.com/v1/"),
+            "https://proxy.example.com/v1/tools/ocr"
+        );
+    }
+
+    #[test]
+    fn parses_ocr_response_with_keepalive_newlines_and_orders_pages() {
+        let raw = "\n\n\n{\"id\":\"ocr-1\",\"object\":\"ocr.result\",\"created\":1700000000,\"purpose\":\"rich_layout_recognition\",\"page_count\":2,\"pages\":[{\"index\":1,\"text\":\"第二页\",\"finish_reason\":\"stop\"},{\"index\":0,\"text\":\"第一页\",\"finish_reason\":\"stop\"}]}";
+        let (text, count) = parse_ocr_response_text(raw).unwrap();
+        assert_eq!(count, 2);
+        assert!(text.contains("--- 第 1 页 ---\n第一页"));
+        assert!(text.find("第一页").unwrap() < text.find("第二页").unwrap());
+    }
+
+    #[test]
+    fn infers_file_name_and_mime_from_magic_bytes() {
+        let (name, mime) = infer_ocr_file_meta("https://example.com/download?id=99", b"%PDF-1.4\n...", 0);
+        assert_eq!(name, "attachment_1.pdf");
+        assert_eq!(mime, "application/pdf");
+
+        let (jpg_name, jpg_mime) = infer_ocr_file_meta("https://cdn.example.com/a/scan01.png", &[0xFF, 0xD8, 0xFF, 0xE0], 1);
+        assert_eq!(jpg_name, "scan01.png");
+        assert_eq!(jpg_mime, "image/jpeg");
     }
 
     #[test]

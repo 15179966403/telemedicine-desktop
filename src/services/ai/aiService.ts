@@ -8,7 +8,13 @@ import type {
   AiToolAuditRecord,
   AIConfigDto,
   AIConfigStatusDto,
+  ReportAiRecord,
+  ReportAiDetail,
+  ReportOcrAttachment,
+  SaveReportAiRecordInput,
 } from '@/types'
+import { API_BASE_URL, STORAGE_KEYS as APP_STORAGE_KEYS } from '@/utils/constants'
+import { useAuthStore } from '@/stores/authStore'
 
 const STORAGE_KEYS = {
   API_KEY: 'deepseek_api_key',
@@ -17,10 +23,26 @@ const STORAGE_KEYS = {
   SESSIONS: 'ai_sessions_cache',
   MESSAGES: 'ai_messages_cache',
   AUDITS: 'ai_audits_cache',
+  REPORT_RECORDS: 'ai_report_records_cache',
+  REPORT_ATTACHMENTS: 'ai_report_attachments_cache',
 }
 
 export const DEFAULT_BASE_URL = 'https://api.deepseek.com/v1'
-export const DEFAULT_MODEL = 'deepseek-chat'
+export const DEFAULT_MODEL = 'deepseek-flash'
+
+const LEGACY_MODEL_ALIASES = new Set([
+  'deepseek-chat',
+  'deepseek-reasoner',
+  'deepseek-4.1-flash',
+])
+
+export function normalizeModelName(model?: string | null): string {
+  const trimmed = (model || '').trim()
+  if (!trimmed || LEGACY_MODEL_ALIASES.has(trimmed.toLowerCase())) {
+    return DEFAULT_MODEL
+  }
+  return trimmed
+}
 
 function isTauriEnvironment(): boolean {
   return (
@@ -121,7 +143,7 @@ export class AIService {
     if (config.baseUrl) {
       localStorage.setItem(STORAGE_KEYS.BASE_URL, config.baseUrl.trim().replace(/\/+$/, ''))
     }
-    if (config.model) localStorage.setItem(STORAGE_KEYS.MODEL, config.model.trim())
+    if (config.model) localStorage.setItem(STORAGE_KEYS.MODEL, normalizeModelName(config.model))
   }
 
   /**
@@ -131,7 +153,11 @@ export class AIService {
     if (isTauriEnvironment()) {
       await this.migrateLegacyLocalConfig()
       try {
-        return await safeInvoke<AIConfigStatusDto>('ai_get_config', {}, 2000)
+        const cfg = await safeInvoke<AIConfigStatusDto>('ai_get_config', {}, 2000)
+        return {
+          ...cfg,
+          model: normalizeModelName(cfg.model),
+        }
       } catch (err) {
         console.warn('Failed to read AI config:', err)
         // 读不到就按“未配置”处理，不能假装已经配置好
@@ -146,7 +172,7 @@ export class AIService {
     return {
       has_configured: Boolean(readLegacyKey(STORAGE_KEYS.API_KEY)),
       base_url: readLegacyKey(STORAGE_KEYS.BASE_URL) || DEFAULT_BASE_URL,
-      model: readLegacyKey(STORAGE_KEYS.MODEL) || DEFAULT_MODEL,
+      model: normalizeModelName(readLegacyKey(STORAGE_KEYS.MODEL)),
       key_protection: 'browser_storage',
     }
   }
@@ -227,8 +253,9 @@ export class AIService {
       readLegacyKey(STORAGE_KEYS.BASE_URL) ||
       DEFAULT_BASE_URL
     ).replace(/\/+$/, '')
-    const effectiveModel =
-      config.model?.trim() || readLegacyKey(STORAGE_KEYS.MODEL) || DEFAULT_MODEL
+    const effectiveModel = normalizeModelName(
+      config.model?.trim() || readLegacyKey(STORAGE_KEYS.MODEL)
+    )
 
     if (!effectiveKey) {
       throw new Error('请先输入有效的 API Key 再进行测试')
@@ -501,19 +528,33 @@ export class AIService {
         content: string
         name?: string
         tool_call_id?: string
+        reasoning_content?: string
       }>
       tools?: any[]
       temperature?: number
       maxTokens?: number
+      thinking?: { type: 'enabled' | 'disabled' }
     },
     onChunk: (payload: StreamChunkPayload) => void
   ): Promise<() => void> {
     if (isTauriEnvironment()) {
       let unlisten: (() => void) | null = null
+      let cleaned = false
+      const cleanup = () => {
+        if (!cleaned && unlisten) {
+          cleaned = true
+          unlisten()
+          unlisten = null
+        }
+      }
+
       try {
         unlisten = await listen<StreamChunkPayload>('ai:chunk', (event) => {
           if (event.payload.request_id === params.requestId) {
             onChunk(event.payload)
+            if (event.payload.done) {
+              cleanup()
+            }
           }
         })
 
@@ -525,14 +566,13 @@ export class AIService {
             tools: params.tools,
             temperature: params.temperature,
             max_tokens: params.maxTokens,
+            thinking: params.thinking,
           },
         })
 
-        return () => {
-          if (unlisten) unlisten()
-        }
+        return cleanup
       } catch (err: any) {
-        if (unlisten) unlisten()
+        cleanup()
         // 桌面端只走原生通道：API Key 由系统加密保存，网页这边拿不到明文，不能再退回浏览器直连
         const reason = err instanceof Error ? err.message : String(err)
         console.warn('Tauri native stream chat failed:', reason)
@@ -575,6 +615,9 @@ export class AIService {
     }
     if (params.maxTokens !== undefined) {
       requestBody.max_tokens = params.maxTokens
+    }
+    if (params.thinking) {
+      requestBody.thinking = params.thinking
     }
 
     fetch(endpoint, {
@@ -750,6 +793,194 @@ export class AIService {
       } catch {}
     }
     return []
+  }
+
+  // -------------------------------------------------------------
+  // 体检报告 DeepSeek OCR 识别与本地解读存储
+  // -------------------------------------------------------------
+
+  private getAuthToken(): string | undefined {
+    try {
+      const fromStorage = localStorage.getItem(APP_STORAGE_KEYS.AUTH_TOKEN)
+      if (fromStorage) return fromStorage
+    } catch {
+      // ignore localStorage read errors
+    }
+    try {
+      return useAuthStore.getState().token || undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  async getReportAiDetail(reportId: string): Promise<ReportAiDetail> {
+    if (isTauriEnvironment()) {
+      return await safeInvoke<ReportAiDetail>(
+        'ai_get_report_ai_detail',
+        { reportId, report_id: reportId },
+        5000
+      )
+    }
+
+    const records = readJson<Record<string, ReportAiRecord>>(STORAGE_KEYS.REPORT_RECORDS, {})
+    const allAtts = readJson<Record<string, ReportOcrAttachment[]>>(
+      STORAGE_KEYS.REPORT_ATTACHMENTS,
+      {}
+    )
+    return {
+      record: records[reportId] || null,
+      attachments: allAtts[reportId] || [],
+    }
+  }
+
+  async listReportAiSummaries(patientId: string): Promise<ReportAiRecord[]> {
+    if (isTauriEnvironment()) {
+      try {
+        return await safeInvoke<ReportAiRecord[]>(
+          'ai_list_report_ai_summaries',
+          { patientId, patient_id: patientId },
+          5000
+        )
+      } catch (err) {
+        console.warn('Failed to list report AI summaries via IPC:', err)
+        return []
+      }
+    }
+
+    const records = readJson<Record<string, ReportAiRecord>>(STORAGE_KEYS.REPORT_RECORDS, {})
+    return Object.values(records).filter((item) => item.patient_id === patientId)
+  }
+
+  async reconcileReportAttachments(
+    reportId: string,
+    patientId: string,
+    fileUrls: string[]
+  ): Promise<ReportAiDetail> {
+    if (isTauriEnvironment()) {
+      return await safeInvoke<ReportAiDetail>(
+        'ai_reconcile_report_attachments',
+        {
+          reportId,
+          report_id: reportId,
+          patientId,
+          patient_id: patientId,
+          fileUrls,
+          file_urls: fileUrls,
+        },
+        5000
+      )
+    }
+
+    const allAtts = readJson<Record<string, ReportOcrAttachment[]>>(
+      STORAGE_KEYS.REPORT_ATTACHMENTS,
+      {}
+    )
+    const prev = allAtts[reportId] || []
+    const now = new Date().toISOString()
+    const next: ReportOcrAttachment[] = fileUrls.map((url, idx) => {
+      const matched = prev.find((p) => p.attachment_index === idx && p.file_url === url)
+      if (matched) return matched
+      return {
+        id: `att_${reportId}_${idx}`,
+        report_id: reportId,
+        patient_id: patientId,
+        attachment_index: idx,
+        file_url: url,
+        file_name: url.split('?')[0].split('/').pop() || `attachment_${idx + 1}`,
+        status: 'pending',
+        ocr_text: null,
+        page_count: 0,
+        error_message: null,
+        updated_at: now,
+      }
+    })
+    allAtts[reportId] = next
+    localStorage.setItem(STORAGE_KEYS.REPORT_ATTACHMENTS, JSON.stringify(allAtts))
+
+    const records = readJson<Record<string, ReportAiRecord>>(STORAGE_KEYS.REPORT_RECORDS, {})
+    return {
+      record: records[reportId] || null,
+      attachments: next,
+    }
+  }
+
+  async recognizeReportAttachment(params: {
+    reportId: string
+    patientId: string
+    attachmentIndex: number
+    fileUrl: string
+    purpose?: 'rich_layout_recognition' | 'text_recognition'
+  }): Promise<ReportOcrAttachment> {
+    if (isTauriEnvironment()) {
+      return await safeInvoke<ReportOcrAttachment>(
+        'ai_ocr_report_attachment',
+        {
+          request: {
+            report_id: params.reportId,
+            patient_id: params.patientId,
+            attachment_index: params.attachmentIndex,
+            file_url: params.fileUrl,
+            purpose: params.purpose || 'rich_layout_recognition',
+            auth_token: this.getAuthToken(),
+            api_base_url: API_BASE_URL,
+          },
+        },
+        210000
+      )
+    }
+
+    throw new Error('当前为浏览器调试模式，DeepSeek OCR 接口需在桌面客户端环境下调用')
+  }
+
+  async saveReportAiRecord(input: SaveReportAiRecordInput): Promise<ReportAiRecord> {
+    if (isTauriEnvironment()) {
+      return await safeInvoke<ReportAiRecord>(
+        'ai_save_report_ai_record',
+        { input },
+        5000
+      )
+    }
+
+    const records = readJson<Record<string, ReportAiRecord>>(STORAGE_KEYS.REPORT_RECORDS, {})
+    const now = new Date().toISOString()
+    const prev = records[input.report_id]
+    const merged: ReportAiRecord = {
+      report_id: input.report_id,
+      patient_id: input.patient_id,
+      report_name: input.report_name !== undefined ? input.report_name : prev?.report_name ?? null,
+      report_time: input.report_time !== undefined ? input.report_time : prev?.report_time ?? null,
+      medical_org: input.medical_org !== undefined ? input.medical_org : prev?.medical_org ?? null,
+      ocr_combined_text:
+        input.ocr_combined_text !== undefined
+          ? input.ocr_combined_text
+          : prev?.ocr_combined_text ?? null,
+      ocr_status: input.ocr_status ?? prev?.ocr_status ?? 'pending',
+      ocr_updated_at:
+        input.ocr_updated_at !== undefined ? input.ocr_updated_at : prev?.ocr_updated_at ?? null,
+      custom_prompt:
+        input.custom_prompt !== undefined ? input.custom_prompt : prev?.custom_prompt ?? null,
+      interpretation_text:
+        input.interpretation_text !== undefined
+          ? input.interpretation_text
+          : prev?.interpretation_text ?? null,
+      reasoning_content:
+        input.reasoning_content !== undefined
+          ? input.reasoning_content
+          : prev?.reasoning_content ?? null,
+      interpretation_model:
+        input.interpretation_model !== undefined
+          ? input.interpretation_model
+          : prev?.interpretation_model ?? null,
+      interpretation_updated_at:
+        input.interpretation_updated_at !== undefined
+          ? input.interpretation_updated_at
+          : prev?.interpretation_updated_at ?? null,
+      created_at: prev?.created_at ?? now,
+      updated_at: now,
+    }
+    records[input.report_id] = merged
+    localStorage.setItem(STORAGE_KEYS.REPORT_RECORDS, JSON.stringify(records))
+    return merged
   }
 }
 

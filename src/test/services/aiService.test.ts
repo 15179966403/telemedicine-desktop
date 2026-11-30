@@ -13,7 +13,7 @@ function databaseSession(): AiSession {
     id: 'db-session-1',
     patient_id: '234',
     title: '张三 的专属健康助理',
-    model: 'deepseek-chat',
+    model: 'deepseek-flash',
     created_at: '2026-11-25T01:00:00.000Z',
     updated_at: '2026-11-25T01:00:00.000Z',
   }

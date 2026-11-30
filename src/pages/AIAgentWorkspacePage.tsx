@@ -23,12 +23,14 @@ import {
   ScheduleOutlined,
   HistoryOutlined,
   BulbOutlined,
+  ScanOutlined,
 } from '@ant-design/icons'
 import { BackButton } from '@/components/BackButton'
 import { useAIAgentStore } from '@/stores/aiAgentStore'
 import { patientService } from '@/services/patientService'
 import { AgentChatInterface } from '@/components/AIAgent/AgentChatInterface'
 import { HealthSchemeGenerator } from '@/components/AIAgent/HealthSchemeGenerator'
+import { ReportAnalysisDrawer } from '@/components/AIAgent/ReportAnalysisDrawer'
 import { SystemSettingsModal } from '@/components/AIAgent/SystemSettingsModal'
 import type { Patient } from '@/types'
 
@@ -53,6 +55,7 @@ export const AIAgentWorkspacePage: React.FC = () => {
 
   // 弹窗与抽屉控制
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [reportDrawerOpen, setReportDrawerOpen] = useState(false)
   const [schemeDrawerOpen, setSchemeDrawerOpen] = useState(false)
   const [auditDrawerOpen, setAuditDrawerOpen] = useState(false)
 
@@ -129,6 +132,15 @@ export const AIAgentWorkspacePage: React.FC = () => {
         </Space>
 
         <Space size="middle">
+          <Button
+            type="primary"
+            ghost
+            icon={<ScanOutlined />}
+            disabled={!currentPatient}
+            onClick={() => setReportDrawerOpen(true)}
+          >
+            体检报告解读
+          </Button>
           <Button
             icon={<ScheduleOutlined />}
             disabled={!currentPatient}
@@ -322,12 +334,21 @@ export const AIAgentWorkspacePage: React.FC = () => {
 
         {/* 中栏：主对话交互区域 */}
         <Content style={{ height: 'calc(100vh - 56px)', overflow: 'hidden' }}>
-          <AgentChatInterface onOpenSettings={() => setSettingsOpen(true)} />
+          <AgentChatInterface
+            onOpenSettings={() => setSettingsOpen(true)}
+            onOpenReportAnalysis={() => setReportDrawerOpen(true)}
+          />
         </Content>
       </Layout>
 
       {/* 弹窗与抽屉 */}
       <SystemSettingsModal visible={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      <ReportAnalysisDrawer
+        visible={reportDrawerOpen}
+        onClose={() => setReportDrawerOpen(false)}
+        patient={currentPatient}
+        onOpenSettings={() => setSettingsOpen(true)}
+      />
       <HealthSchemeGenerator visible={schemeDrawerOpen} onClose={() => setSchemeDrawerOpen(false)} />
 
       {/* 工具审计日志抽屉 */}

@@ -8,7 +8,7 @@ import {
   Alert,
   Tag,
   Space,
-  Select,
+  AutoComplete,
   Popconfirm,
   message,
 } from 'antd'
@@ -284,25 +284,26 @@ export const SystemSettingsModal: React.FC<SystemSettingsModalProps> = ({
           label="模型 (Model)"
           name="model"
           rules={[{ required: true, message: '请选择或输入模型标识' }]}
-          extra="官方标准模型：deepseek-chat 对应 DeepSeek-V3；deepseek-reasoner 对应 DeepSeek-R1（深度思考长思维链）。"
+          extra="默认使用最新的 deepseek-flash（支持视觉与深度思考）；复杂长文本深度推理可选 deepseek-v4-pro，也可手动输入兼容模型名。"
         >
-          <Select
+          <AutoComplete
+            placeholder="请选择或输入模型标识，例如 deepseek-flash"
             options={[
               {
-                value: 'deepseek-chat',
+                value: 'deepseek-flash',
                 label: (
                   <Space>
-                    <span>deepseek-chat</span>
-                    <Tag color="blue">默认推荐 / DeepSeek-V3</Tag>
+                    <span>deepseek-flash</span>
+                    <Tag color="blue">默认推荐 / 支持深度思考与多模态</Tag>
                   </Space>
                 ),
               },
               {
-                value: 'deepseek-reasoner',
+                value: 'deepseek-v4-pro',
                 label: (
                   <Space>
-                    <span>deepseek-reasoner</span>
-                    <Tag color="purple">DeepSeek-R1 / 深度思考</Tag>
+                    <span>deepseek-v4-pro</span>
+                    <Tag color="purple">旗舰深度推理</Tag>
                   </Space>
                 ),
               },

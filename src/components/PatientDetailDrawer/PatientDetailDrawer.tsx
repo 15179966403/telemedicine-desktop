@@ -40,9 +40,11 @@ import {
   SyncOutlined,
   DownloadOutlined,
   DeleteOutlined,
+  ScanOutlined,
 } from '@ant-design/icons'
-import type { CustomerRecord, Patient, MedicalReport, QuestionnaireRecord, HealthSchemeRecord } from '@/types'
+import type { CustomerRecord, Patient, MedicalReport, QuestionnaireRecord, HealthSchemeRecord, ReportAiRecord } from '@/types'
 import { PatientService } from '@/services/patientService'
+import { aiService } from '@/services/ai/aiService'
 import { CustomerMemoPanel } from '@/components/CustomerMemoPanel'
 import { ReportFileService, ReportStatusResult, SchemeStatusResult, DictService, type DictItem } from '@/services'
 import { UploadMedicalReportModal } from '@/components/UploadMedicalReportModal'
@@ -50,6 +52,8 @@ import { MedicalReportPreviewModal } from '@/components/MedicalReportPreviewModa
 import { ReportStorageSettingModal } from '@/components/ReportStorageSettingModal'
 import { QuestionnaireDetailModal } from '@/components/QuestionnaireDetailModal'
 import { EditHealthSchemeModal, HealthSchemePreviewModal } from '@/components/HealthScheme'
+import { ReportAnalysisDrawer } from '@/components/AIAgent/ReportAnalysisDrawer'
+import { SystemSettingsModal } from '@/components/AIAgent/SystemSettingsModal'
 import { resolveCustomerDisplayName } from '@/components/AppointmentModal/AppointmentModal'
 import { API_BASE_URL } from '@/utils/constants'
 import {
@@ -91,6 +95,10 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
   const [uploadModalVisible, setUploadModalVisible] = useState(false)
   const [reportPreviewVisible, setReportPreviewVisible] = useState(false)
   const [selectedReportForPreview, setSelectedReportForPreview] = useState<MedicalReport | null>(null)
+  const [reportAiDrawerVisible, setReportAiDrawerVisible] = useState(false)
+  const [selectedReportIdForAi, setSelectedReportIdForAi] = useState<string | number | null>(null)
+  const [reportAiSummaryMap, setReportAiSummaryMap] = useState<Record<string, ReportAiRecord>>({})
+  const [aiSettingsVisible, setAiSettingsVisible] = useState(false)
 
   // 健康生活问卷状态
   const [questionnaires, setQuestionnaires] = useState<QuestionnaireRecord[]>([])
@@ -182,6 +190,21 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
     setReportStatusMap(prev => ({ ...prev, ...newMap }))
   }
 
+  // 加载该客户在本地缓存的报告 AI 识别与解读状态
+  const loadReportAiSummaries = async (custId?: string | number | null) => {
+    if (custId == null || custId === '') return
+    try {
+      const list = await aiService.listReportAiSummaries(String(custId))
+      const map: Record<string, ReportAiRecord> = {}
+      for (const rec of list) {
+        map[rec.report_id] = rec
+      }
+      setReportAiSummaryMap(map)
+    } catch (err) {
+      console.warn('Load report AI summaries failed:', err)
+    }
+  }
+
   // 当抽屉打开时加载档案详情及体检报告列表（对接后台 /admin/peCustomer/reportPageList）
   useEffect(() => {
     if (visible && activeCustomer) {
@@ -211,6 +234,7 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
             try {
               const reportList = await patientService.fetchCustomerReports(systemArchiveId)
               setReports(reportList || [])
+              loadReportAiSummaries(systemArchiveId)
               if (reportList && reportList.length > 0) {
                 checkReportsStatus(reportList, loadedCust)
               }
@@ -235,6 +259,7 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
             try {
               const reportList = await patientService.fetchCustomerReports(fallbackArchiveId)
               setReports(reportList || [])
+              loadReportAiSummaries(fallbackArchiveId)
               if (reportList && reportList.length > 0) {
                 checkReportsStatus(reportList, activeCustomer)
               }
@@ -253,6 +278,9 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
       setReports([])
       setReportPreviewVisible(false)
       setSelectedReportForPreview(null)
+      setReportAiDrawerVisible(false)
+      setSelectedReportIdForAi(null)
+      setReportAiSummaryMap({})
       setReportStatusMap({})
       setQuestionnaires([])
       setSelectedQuestionnaireId(null)
@@ -539,6 +567,7 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
       .then(res => {
         const list = res || []
         setReports(list)
+        loadReportAiSummaries(systemArchiveId)
         message.success('体检报告列表已刷新')
         if (list.length > 0) {
           checkReportsStatus(list, cust)
@@ -976,6 +1005,17 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                       </Button>
                       <Button
                         size="small"
+                        icon={<ScanOutlined />}
+                        disabled={reports.length === 0}
+                        onClick={() => {
+                          setSelectedReportIdForAi(null)
+                          setReportAiDrawerVisible(true)
+                        }}
+                      >
+                        AI 报告解读
+                      </Button>
+                      <Button
+                        size="small"
                         icon={<FolderOpenOutlined />}
                         onClick={handleOpenCustomerFolder}
                       >
@@ -1159,18 +1199,45 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                       {
                         title: '操作',
                         key: 'action',
-                        width: 235,
+                        width: 295,
                         fixed: 'right' as const,
                         render: (_: any, record: MedicalReport) => {
                           const repId = record.reportId ?? record.id
                           const fileCount = resolveReportAttachmentUrls(record.fileUrls).length
                           const status = reportStatusMap[String(repId)]
+                          const aiSummary = repId != null ? reportAiSummaryMap[String(repId)] : undefined
+                          const hasAiInterpretation = Boolean(aiSummary?.interpretation_text?.trim())
                           const isDownloading = downloadingReportId === repId
                           const isReady = status?.allDownloaded
                           const hasLocalFiles = isReady || (status?.files?.some(f => f.exists) ?? false)
 
                           return (
                             <Space size={2} wrap>
+                              <Tooltip
+                                title={
+                                  hasAiInterpretation
+                                    ? '已生成本地 AI 解读，点击查看或继续修改'
+                                    : '使用 DeepSeek OCR 识别并生成微信群客户版解读'
+                                }
+                              >
+                                <Button
+                                  size="small"
+                                  icon={<ScanOutlined />}
+                                  style={
+                                    hasAiInterpretation
+                                      ? { color: '#52c41a', borderColor: '#b7eb8f', background: '#f6ffed' }
+                                      : { color: '#1677ff', borderColor: '#91caff' }
+                                  }
+                                  disabled={fileCount === 0}
+                                  onClick={() => {
+                                    setSelectedReportIdForAi(repId ?? null)
+                                    setReportAiDrawerVisible(true)
+                                  }}
+                                >
+                                  {hasAiInterpretation ? '已解读' : 'AI 解读'}
+                                </Button>
+                              </Tooltip>
+
                               <Button
                                 type="primary"
                                 size="small"
@@ -1732,6 +1799,26 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
         onSuccess={() => {
           handleRefreshReports()
         }}
+      />
+
+      {/* 体检报告 AI 识别与解读抽屉 */}
+      <ReportAnalysisDrawer
+        visible={reportAiDrawerVisible}
+        onClose={() => {
+          setReportAiDrawerVisible(false)
+          const cust = profileData || activeCustomer
+          loadReportAiSummaries(cust?.id ?? cust?.customerId)
+        }}
+        customer={profileData || activeCustomer}
+        reports={reports}
+        initialReportId={selectedReportIdForAi}
+        onOpenSettings={() => setAiSettingsVisible(true)}
+      />
+
+      {/* AI 接口设置弹窗（从档案抽屉直接进入报告解读时若未配 Key 可就地配置） */}
+      <SystemSettingsModal
+        visible={aiSettingsVisible}
+        onClose={() => setAiSettingsVisible(false)}
       />
 
       {/* 健康生活问卷详情弹窗 */}

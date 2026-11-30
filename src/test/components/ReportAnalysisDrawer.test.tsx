@@ -1,0 +1,261 @@
+import React from 'react'
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { render, screen, waitFor, fireEvent } from '@testing-library/react'
+import type { MedicalReport, ReportAiDetail, ReportOcrAttachment, StreamChunkPayload } from '@/types'
+
+const aiMocks = vi.hoisted(() => ({
+  getApiKeyStatus: vi.fn(),
+  getAIConfig: vi.fn(),
+  listReportAiSummaries: vi.fn(),
+  reconcileReportAttachments: vi.fn(),
+  recognizeReportAttachment: vi.fn(),
+  getReportAiDetail: vi.fn(),
+  saveReportAiRecord: vi.fn(),
+  startStreamChat: vi.fn(),
+  abortStreamChat: vi.fn(),
+}))
+
+vi.mock('@/services/ai/aiService', () => ({
+  aiService: aiMocks,
+  DEFAULT_MODEL: 'deepseek-flash',
+}))
+
+vi.mock('@/components/MedicalReportPreviewModal', () => ({
+  MedicalReportPreviewModal: ({ visible, report }: any) =>
+    visible ? <div data-testid="mock-preview-modal">原件预览:{report?.reportName}</div> : null,
+}))
+
+import { ReportAnalysisDrawer } from '@/components/AIAgent/ReportAnalysisDrawer'
+
+const sampleReport: MedicalReport = {
+  reportId: 'rep-101',
+  reportName: '2026年度常规体检报告',
+  medicalOrg: '美年大健康',
+  reportTime: '2026-11-25',
+  fileUrls: [
+    'https://example.com/img1.jpg',
+    'https://example.com/img2.jpg',
+  ],
+}
+
+function makeAttachment(
+  index: number,
+  status: 'pending' | 'completed' | 'failed',
+  ocrText: string | null = null,
+  errorMessage: string | null = null
+): ReportOcrAttachment {
+  return {
+    id: `att-${index}`,
+    report_id: 'rep-101',
+    patient_id: 'cust-1',
+    attachment_index: index,
+    file_url: `https://example.com/img${index + 1}.jpg`,
+    file_name: `img${index + 1}.jpg`,
+    status,
+    ocr_text: ocrText,
+    page_count: status === 'completed' ? 1 : 0,
+    error_message: errorMessage,
+    updated_at: '2026-11-30T08:00:00Z',
+  }
+}
+
+describe('ReportAnalysisDrawer：识别、局部重试、原件查看与深度思考解读', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    aiMocks.getApiKeyStatus.mockResolvedValue(true)
+    aiMocks.getAIConfig.mockResolvedValue({
+      has_configured: true,
+      base_url: 'https://api.deepseek.com/v1',
+      model: 'deepseek-flash',
+    })
+    aiMocks.listReportAiSummaries.mockResolvedValue([])
+    aiMocks.saveReportAiRecord.mockImplementation(async (input: any) => ({
+      ...input,
+      ocr_status: 'completed',
+      created_at: '2026-11-30T08:00:00Z',
+      updated_at: '2026-11-30T08:00:00Z',
+    }))
+
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: vi.fn().mockResolvedValue(undefined) },
+      configurable: true,
+    })
+  })
+
+  it('部分附件识别失败后，仅重试失败的附件并支持查看报告原件', async () => {
+    const initialDetail: ReportAiDetail = {
+      record: null,
+      attachments: [makeAttachment(0, 'pending'), makeAttachment(1, 'pending')],
+    }
+    aiMocks.reconcileReportAttachments.mockResolvedValue(initialDetail)
+
+    // 第一次：第1个成功，第2个失败
+    aiMocks.recognizeReportAttachment
+      .mockResolvedValueOnce(makeAttachment(0, 'completed', '谷丙转氨酶 52 U/L'))
+      .mockResolvedValueOnce(makeAttachment(1, 'failed', null, '连接超时'))
+      // 重试失败项时，仅会再调一次（index 1）
+      .mockResolvedValueOnce(makeAttachment(1, 'completed', '甘油三酯 2.3 mmol/L'))
+
+    aiMocks.getReportAiDetail
+      .mockResolvedValueOnce({
+        record: {
+          report_id: 'rep-101',
+          patient_id: 'cust-1',
+          ocr_combined_text: '【附件 1 · img1.jpg】\n谷丙转氨酶 52 U/L',
+          ocr_status: 'partial',
+          created_at: '2026-11-30T08:00:00Z',
+          updated_at: '2026-11-30T08:00:00Z',
+        },
+        attachments: [
+          makeAttachment(0, 'completed', '谷丙转氨酶 52 U/L'),
+          makeAttachment(1, 'failed', null, '连接超时'),
+        ],
+      })
+      .mockResolvedValueOnce({
+        record: {
+          report_id: 'rep-101',
+          patient_id: 'cust-1',
+          ocr_combined_text: '【附件 1 · img1.jpg】\n谷丙转氨酶 52 U/L',
+          ocr_status: 'partial',
+          created_at: '2026-11-30T08:00:00Z',
+          updated_at: '2026-11-30T08:00:00Z',
+        },
+        attachments: [
+          makeAttachment(0, 'completed', '谷丙转氨酶 52 U/L'),
+          makeAttachment(1, 'failed', null, '连接超时'),
+        ],
+      })
+      .mockResolvedValueOnce({
+        record: {
+          report_id: 'rep-101',
+          patient_id: 'cust-1',
+          ocr_combined_text:
+            '【附件 1 · img1.jpg】\n谷丙转氨酶 52 U/L\n\n【附件 2 · img2.jpg】\n甘油三酯 2.3 mmol/L',
+          ocr_status: 'completed',
+          created_at: '2026-11-30T08:00:00Z',
+          updated_at: '2026-11-30T08:00:00Z',
+        },
+        attachments: [
+          makeAttachment(0, 'completed', '谷丙转氨酶 52 U/L'),
+          makeAttachment(1, 'completed', '甘油三酯 2.3 mmol/L'),
+        ],
+      })
+
+    render(
+      <ReportAnalysisDrawer
+        visible={true}
+        onClose={vi.fn()}
+        customer={{ id: 'cust-1', customerName: '张伟', mobile: '13900000000' }}
+        reports={[sampleReport]}
+        initialReportId="rep-101"
+      />
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('开始识别报告')).toBeInTheDocument()
+    })
+
+    // 点击“查看报告原件”
+    fireEvent.click(screen.getAllByText('查看报告原件')[0])
+    expect(screen.getByTestId('mock-preview-modal')).toHaveTextContent('2026年度常规体检报告')
+
+    // 开始顺序识别
+    fireEvent.click(screen.getByText('开始识别报告'))
+
+    await waitFor(() => {
+      expect(screen.getByText(/仅重试失败附件 \(1\)/)).toBeInTheDocument()
+    })
+    expect(aiMocks.recognizeReportAttachment).toHaveBeenCalledTimes(2)
+
+    // 仅重试失败的附件（index 1）
+    fireEvent.click(screen.getByText(/仅重试失败附件 \(1\)/))
+
+    await waitFor(() => {
+      expect(aiMocks.recognizeReportAttachment).toHaveBeenCalledTimes(3)
+    })
+    expect(aiMocks.recognizeReportAttachment).toHaveBeenLastCalledWith(
+      expect.objectContaining({ attachmentIndex: 1 })
+    )
+  })
+
+  it('生成解读时默认开启深度思考、带上医生补充要求，并可修改和一键复制微信文本', async () => {
+    const readyDetail: ReportAiDetail = {
+      record: {
+        report_id: 'rep-101',
+        patient_id: 'cust-1',
+        ocr_combined_text: '空腹血糖 7.2 mmol/L（参考 3.9-6.1）',
+        ocr_status: 'completed',
+        created_at: '2026-11-30T08:00:00Z',
+        updated_at: '2026-11-30T08:00:00Z',
+      },
+      attachments: [makeAttachment(0, 'completed', '空腹血糖 7.2 mmol/L（参考 3.9-6.1）')],
+    }
+    aiMocks.reconcileReportAttachments.mockResolvedValue(readyDetail)
+
+    aiMocks.startStreamChat.mockImplementation(
+      async (_params: any, onChunk: (payload: StreamChunkPayload) => void) => {
+        onChunk({
+          request_id: _params.requestId,
+          delta_reasoning: '先分析空腹血糖升高幅度...',
+          done: false,
+        })
+        onChunk({
+          request_id: _params.requestId,
+          delta_content: '【报告整体概览】\n本次血糖偏高，建议控制精制碳水。',
+          done: false,
+        })
+        onChunk({
+          request_id: _params.requestId,
+          done: true,
+        })
+        return () => {}
+      }
+    )
+
+    render(
+      <ReportAnalysisDrawer
+        visible={true}
+        onClose={vi.fn()}
+        customer={{ id: 'cust-1', customerName: '张伟', mobile: '13900000000' }}
+        reports={[sampleReport]}
+        initialReportId="rep-101"
+      />
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('生成解读报告')).toBeInTheDocument()
+    })
+
+    // 填写医生补充要求
+    const promptInput = screen.getByPlaceholderText(/输入您对本次解读的特别要求/)
+    fireEvent.change(promptInput, { target: { value: '提醒客户少喝含糖饮料' } })
+
+    fireEvent.click(screen.getByText('生成解读报告'))
+
+    await waitFor(() => {
+      expect(aiMocks.startStreamChat).toHaveBeenCalledTimes(1)
+    })
+
+    const callParams = aiMocks.startStreamChat.mock.calls[0][0]
+    expect(callParams.thinking).toEqual({ type: 'enabled' })
+    expect(callParams.messages[1].content).toContain('提醒客户少喝含糖饮料')
+
+    // 医生在文本域手动修改并一键复制
+    const editor = screen.getByPlaceholderText(/生成后的体检报告解读将呈现在这里/) as HTMLTextAreaElement
+    await waitFor(() => {
+      expect(editor.value).toContain('本次血糖偏高')
+    })
+
+    fireEvent.change(editor, {
+      target: { value: '【报告整体概览】\n张伟您好，本次血糖略偏高，建议先控糖并在两周后复查。' },
+    })
+
+    fireEvent.click(screen.getByText('一键复制微信文本'))
+
+    await waitFor(() => {
+      expect(navigator.clipboard.writeText).toHaveBeenCalledWith(
+        '【报告整体概览】\n张伟您好，本次血糖略偏高，建议先控糖并在两周后复查。'
+      )
+    })
+  })
+})

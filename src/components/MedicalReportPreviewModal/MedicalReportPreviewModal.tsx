@@ -71,6 +71,7 @@ export interface MedicalReportPreviewModalProps {
   reportStatus?: ReportStatusResult | null
   isDownloading?: boolean
   isLocallyDownloaded?: boolean
+  zIndex?: number
 }
 
 export const MedicalReportPreviewModal: React.FC<MedicalReportPreviewModalProps> = ({
@@ -83,6 +84,7 @@ export const MedicalReportPreviewModal: React.FC<MedicalReportPreviewModalProps>
   reportStatus,
   isDownloading,
   isLocallyDownloaded,
+  zIndex,
 }) => {
   const [activeUrlIndex, setActiveUrlIndex] = useState(0)
   const [imageScale, setImageScale] = useState(1)
@@ -421,6 +423,7 @@ export const MedicalReportPreviewModal: React.FC<MedicalReportPreviewModalProps>
       }
       open={visible}
       onCancel={onClose}
+      zIndex={zIndex}
       width={1020}
       style={{ top: 16 }}
       styles={{

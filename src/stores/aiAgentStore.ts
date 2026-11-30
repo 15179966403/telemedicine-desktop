@@ -1,6 +1,6 @@
 // AI Person Agent 状态管理 (aiAgentStore)
 import { create } from 'zustand'
-import { aiService } from '@/services/ai/aiService'
+import { aiService, DEFAULT_MODEL } from '@/services/ai/aiService'
 import { idempotencyService } from '@/services/ai/idempotencyService'
 import { toolSandbox } from '@/services/ai/toolSandbox'
 import { contextCompressor } from '@/services/ai/contextCompressor'
@@ -97,7 +97,7 @@ export const useAIAgentStore = create<AIAgentState>((set, get) => ({
           id: `sess_${patient.id}`,
           patient_id: String(patient.id),
           title: `${patient.name} 的专属健康助理`,
-          model: 'deepseek-chat',
+          model: DEFAULT_MODEL,
           created_at: new Date().toISOString(),
           updated_at: new Date().toISOString(),
         }
@@ -189,7 +189,7 @@ export const useAIAgentStore = create<AIAgentState>((set, get) => ({
             id: `sess_${pId}_${Date.now()}`,
             patient_id: String(pId),
             title: `${pName} 的专属健康助理`,
-            model: 'deepseek-chat',
+            model: DEFAULT_MODEL,
             created_at: new Date().toISOString(),
             updated_at: new Date().toISOString(),
           }

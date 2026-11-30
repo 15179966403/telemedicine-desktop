@@ -153,6 +153,11 @@ pub fn run() {
             ai_fail_idempotency,
             ai_log_tool_audit,
             ai_get_tool_audits,
+            ai_get_report_ai_detail,
+            ai_list_report_ai_summaries,
+            ai_reconcile_report_attachments,
+            ai_save_report_ai_record,
+            ai_ocr_report_attachment,
         ])
         .setup(|app| {
             // 初始化数据库并确保在窗口与命令监听前就绪

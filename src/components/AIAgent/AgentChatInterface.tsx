@@ -28,7 +28,9 @@ import {
   ScheduleOutlined,
   HeartOutlined,
   BulbOutlined,
+  ScanOutlined,
 } from '@ant-design/icons'
+import { DEFAULT_MODEL } from '@/services/ai/aiService'
 import { useAIAgentStore } from '@/stores/aiAgentStore'
 import { ToolConfirmationCard } from './ToolConfirmationCard'
 
@@ -36,10 +38,12 @@ const { Text } = Typography
 
 interface AgentChatInterfaceProps {
   onOpenSettings: () => void
+  onOpenReportAnalysis?: () => void
 }
 
 export const AgentChatInterface: React.FC<AgentChatInterfaceProps> = ({
   onOpenSettings,
+  onOpenReportAnalysis,
 }) => {
   const {
     currentPatient,
@@ -91,8 +95,18 @@ export const AgentChatInterface: React.FC<AgentChatInterfaceProps> = ({
     message.success('已复制到剪贴板')
   }
 
-  // 快捷提示卡片项（体检报告暂时读不到正文，所以没有“解读体检报告”这一项）
+  // 快捷提示卡片项
   const promptItems = [
+    ...(onOpenReportAnalysis
+      ? [
+          {
+            key: 'report-analysis',
+            icon: <ScanOutlined style={{ color: '#1677ff' }} />,
+            label: '体检报告 AI 识别与解读',
+            description: '调用 DeepSeek OCR 识别报告原件并生成发微信群的客户版解读',
+          },
+        ]
+      : []),
     {
       key: 'history',
       icon: <MedicineBoxOutlined style={{ color: '#52c41a' }} />,
@@ -157,7 +171,7 @@ export const AgentChatInterface: React.FC<AgentChatInterfaceProps> = ({
                   `${currentPatient?.name || '健康客户'} 的专属健康助理`}
               </Text>
               <Tag color="processing" style={{ borderRadius: 10 }}>
-                {currentSession?.model || 'deepseek-chat'}
+                {currentSession?.model || DEFAULT_MODEL}
               </Tag>
             </div>
             <Text type="secondary" style={{ fontSize: 12 }}>
@@ -271,13 +285,17 @@ export const AgentChatInterface: React.FC<AgentChatInterfaceProps> = ({
                 </div>
               }
               title={`您好，我是为 ${currentPatient?.name || '当前客户'} 服务的专属健康管理 AI 助理`}
-              description="由 DeepSeek 大模型驱动。可以查询客户档案、体检报告列表和服务记录，协助拟定随访日程与慢病生活方式方案。"
+              description="由 DeepSeek 大模型驱动。可以查询客户档案、体检报告列表和服务记录，支持 OCR 识别解读体检报告并协助拟定随访日程与慢病方案。"
             />
 
             <Prompts
               title="💡 快捷临床与健管指令"
               items={promptItems}
               onItemClick={(item) => {
+                if (item.data.key === 'report-analysis' && onOpenReportAnalysis) {
+                  onOpenReportAnalysis()
+                  return
+                }
                 const label = item.data.label
                 if (typeof label === 'string') {
                   handleSend(label)

@@ -51,3 +51,73 @@ pub struct AiToolAuditRecord {
     pub execution_result: Option<String>,
     pub created_at: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportAiRecord {
+    pub report_id: String,
+    pub patient_id: String,
+    pub report_name: Option<String>,
+    pub report_time: Option<String>,
+    pub medical_org: Option<String>,
+    pub ocr_combined_text: Option<String>,
+    pub ocr_status: String, // "pending" | "partial" | "completed" | "failed"
+    pub ocr_updated_at: Option<String>,
+    pub custom_prompt: Option<String>,
+    pub interpretation_text: Option<String>,
+    pub reasoning_content: Option<String>,
+    pub interpretation_model: Option<String>,
+    pub interpretation_updated_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportOcrAttachment {
+    pub id: String,
+    pub report_id: String,
+    pub patient_id: String,
+    pub attachment_index: i32,
+    pub file_url: String,
+    pub file_name: Option<String>,
+    pub status: String, // "pending" | "completed" | "failed"
+    pub ocr_text: Option<String>,
+    pub page_count: i32,
+    pub error_message: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportAiDetail {
+    pub record: Option<ReportAiRecord>,
+    pub attachments: Vec<ReportOcrAttachment>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveReportOcrAttachmentInput {
+    pub report_id: String,
+    pub patient_id: String,
+    pub attachment_index: i32,
+    pub file_url: String,
+    pub file_name: Option<String>,
+    pub status: String,
+    pub ocr_text: Option<String>,
+    pub page_count: i32,
+    pub error_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveReportAiRecordInput {
+    pub report_id: String,
+    pub patient_id: String,
+    pub report_name: Option<String>,
+    pub report_time: Option<String>,
+    pub medical_org: Option<String>,
+    pub ocr_combined_text: Option<String>,
+    pub ocr_status: Option<String>,
+    pub ocr_updated_at: Option<String>,
+    pub custom_prompt: Option<String>,
+    pub interpretation_text: Option<String>,
+    pub reasoning_content: Option<String>,
+    pub interpretation_model: Option<String>,
+    pub interpretation_updated_at: Option<String>,
+}

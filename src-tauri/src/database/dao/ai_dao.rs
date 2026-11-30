@@ -1,6 +1,9 @@
 // AI 专属数据访问层 (AiDao)
-use crate::database::connection::{get_database, try_get_database, DbConnection};
-use crate::models::{AiSession, AiMessage, AiIdempotencyRecord, AiToolAuditRecord};
+use crate::database::connection::{try_get_database, DbConnection};
+use crate::models::{
+    AiIdempotencyRecord, AiMessage, AiSession, AiToolAuditRecord, ReportAiDetail, ReportAiRecord,
+    ReportOcrAttachment, SaveReportAiRecordInput, SaveReportOcrAttachmentInput,
+};
 use rusqlite::{params, OptionalExtension, Result};
 use uuid::Uuid;
 
@@ -56,7 +59,7 @@ impl AiDao {
         let session_id = Uuid::new_v4().to_string();
         conn.execute(
             "INSERT INTO ai_sessions (id, patient_id, title, model, rolling_summary, system_prompt)
-             VALUES (?1, ?2, ?3, 'deepseek-4.1-flash', NULL, NULL)",
+             VALUES (?1, ?2, ?3, 'deepseek-flash', NULL, NULL)",
             params![session_id, patient_id, default_title],
         )?;
 
@@ -64,7 +67,7 @@ impl AiDao {
             id: session_id,
             patient_id: patient_id.to_string(),
             title: default_title.to_string(),
-            model: "deepseek-4.1-flash".to_string(),
+            model: "deepseek-flash".to_string(),
             rolling_summary: None,
             system_prompt: None,
             created_at: chrono::Utc::now().to_rfc3339(),
@@ -363,6 +366,403 @@ impl AiDao {
         let res = stmt.query_row(params![key], |row| row.get(0)).optional()?;
         Ok(res)
     }
+
+    // -------------------------------------------------------------
+    // 体检报告 OCR 识别与解读存储
+    // -------------------------------------------------------------
+
+    fn now_iso() -> String {
+        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    }
+
+    fn map_report_record(row: &rusqlite::Row) -> rusqlite::Result<ReportAiRecord> {
+        Ok(ReportAiRecord {
+            report_id: row.get(0)?,
+            patient_id: row.get(1)?,
+            report_name: row.get(2)?,
+            report_time: row.get(3)?,
+            medical_org: row.get(4)?,
+            ocr_combined_text: row.get(5)?,
+            ocr_status: row.get(6)?,
+            ocr_updated_at: row.get(7)?,
+            custom_prompt: row.get(8)?,
+            interpretation_text: row.get(9)?,
+            reasoning_content: row.get(10)?,
+            interpretation_model: row.get(11)?,
+            interpretation_updated_at: row.get(12)?,
+            created_at: row.get(13)?,
+            updated_at: row.get(14)?,
+        })
+    }
+
+    fn map_report_attachment(row: &rusqlite::Row) -> rusqlite::Result<ReportOcrAttachment> {
+        Ok(ReportOcrAttachment {
+            id: row.get(0)?,
+            report_id: row.get(1)?,
+            patient_id: row.get(2)?,
+            attachment_index: row.get(3)?,
+            file_url: row.get(4)?,
+            file_name: row.get(5)?,
+            status: row.get(6)?,
+            ocr_text: row.get(7)?,
+            page_count: row.get(8)?,
+            error_message: row.get(9)?,
+            updated_at: row.get(10)?,
+        })
+    }
+
+    fn query_attachments_with_conn(
+        conn: &rusqlite::Connection,
+        report_id: &str,
+    ) -> Result<Vec<ReportOcrAttachment>, Box<dyn std::error::Error>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, report_id, patient_id, attachment_index, file_url, file_name,
+                    status, ocr_text, page_count, error_message, updated_at
+             FROM report_ocr_attachments
+             WHERE report_id = ?1
+             ORDER BY attachment_index ASC",
+        )?;
+        let iter = stmt.query_map(params![report_id], Self::map_report_attachment)?;
+        let mut items = Vec::new();
+        for item in iter {
+            items.push(item?);
+        }
+        Ok(items)
+    }
+
+    fn query_record_with_conn(
+        conn: &rusqlite::Connection,
+        report_id: &str,
+    ) -> Result<Option<ReportAiRecord>, Box<dyn std::error::Error>> {
+        let mut stmt = conn.prepare(
+            "SELECT report_id, patient_id, report_name, report_time, medical_org,
+                    ocr_combined_text, ocr_status, ocr_updated_at, custom_prompt,
+                    interpretation_text, reasoning_content, interpretation_model,
+                    interpretation_updated_at, created_at, updated_at
+             FROM report_ai_records
+             WHERE report_id = ?1",
+        )?;
+        let res = stmt
+            .query_row(params![report_id], Self::map_report_record)
+            .optional()?;
+        Ok(res)
+    }
+
+    fn summarize_attachments(attachments: &[ReportOcrAttachment]) -> (String, String) {
+        if attachments.is_empty() {
+            return ("pending".to_string(), String::new());
+        }
+        let completed_count = attachments.iter().filter(|a| a.status == "completed").count();
+        let failed_count = attachments.iter().filter(|a| a.status == "failed").count();
+
+        let status = if completed_count == attachments.len() {
+            "completed".to_string()
+        } else if completed_count > 0 {
+            "partial".to_string()
+        } else if failed_count > 0 {
+            "failed".to_string()
+        } else {
+            "pending".to_string()
+        };
+
+        let mut parts = Vec::new();
+        for att in attachments {
+            if att.status == "completed" {
+                if let Some(text) = att.ocr_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let label = att
+                        .file_name
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|name| format!("【附件 {} · {}】", att.attachment_index + 1, name))
+                        .unwrap_or_else(|| format!("【附件 {}】", att.attachment_index + 1));
+                    parts.push(format!("{}\n{}", label, text));
+                }
+            }
+        }
+        (status, parts.join("\n\n"))
+    }
+
+    fn sync_record_ocr_from_attachments(
+        tx: &rusqlite::Transaction,
+        report_id: &str,
+        patient_id: &str,
+        now: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let attachments = Self::query_attachments_with_conn(tx, report_id)?;
+        let (ocr_status, combined_text) = Self::summarize_attachments(&attachments);
+        let existing = Self::query_record_with_conn(tx, report_id)?;
+
+        if existing.is_some() {
+            tx.execute(
+                "UPDATE report_ai_records
+                 SET ocr_combined_text = ?1, ocr_status = ?2, ocr_updated_at = ?3, updated_at = ?3
+                 WHERE report_id = ?4",
+                params![combined_text, ocr_status, now, report_id],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO report_ai_records (
+                    report_id, patient_id, ocr_combined_text, ocr_status, ocr_updated_at, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5)",
+                params![report_id, patient_id, combined_text, ocr_status, now],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn get_report_ai_detail(&self, report_id: &str) -> Result<ReportAiDetail, Box<dyn std::error::Error>> {
+        let conn = self.connection.lock().unwrap();
+        let record = Self::query_record_with_conn(&conn, report_id)?;
+        let attachments = Self::query_attachments_with_conn(&conn, report_id)?;
+        Ok(ReportAiDetail { record, attachments })
+    }
+
+    pub fn list_report_ai_summaries(&self, patient_id: &str) -> Result<Vec<ReportAiRecord>, Box<dyn std::error::Error>> {
+        let conn = self.connection.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT report_id, patient_id, report_name, report_time, medical_org,
+                    ocr_combined_text, ocr_status, ocr_updated_at, custom_prompt,
+                    interpretation_text, reasoning_content, interpretation_model,
+                    interpretation_updated_at, created_at, updated_at
+             FROM report_ai_records
+             WHERE patient_id = ?1
+             ORDER BY updated_at DESC",
+        )?;
+        let iter = stmt.query_map(params![patient_id], Self::map_report_record)?;
+        let mut records = Vec::new();
+        for row in iter {
+            records.push(row?);
+        }
+        Ok(records)
+    }
+
+    /// 同步报告的最新附件清单：同序号且同 URL 的附件保留既有识别结果，其余重置或补建
+    pub fn reconcile_report_attachments(
+        &self,
+        report_id: &str,
+        patient_id: &str,
+        file_urls: &[String],
+    ) -> Result<ReportAiDetail, Box<dyn std::error::Error>> {
+        let mut conn = self.connection.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = Self::now_iso();
+
+        let existing = Self::query_attachments_with_conn(&tx, report_id)?;
+        let mut changed = false;
+
+        // 删除多出来的旧附件行
+        let new_len = file_urls.len() as i32;
+        let deleted = tx.execute(
+            "DELETE FROM report_ocr_attachments WHERE report_id = ?1 AND attachment_index >= ?2",
+            params![report_id, new_len],
+        )?;
+        if deleted > 0 {
+            changed = true;
+        }
+
+        for (idx, url) in file_urls.iter().enumerate() {
+            let idx_i32 = idx as i32;
+            let matched = existing
+                .iter()
+                .find(|item| item.attachment_index == idx_i32);
+
+            if let Some(prev) = matched {
+                if prev.file_url == *url {
+                    continue;
+                }
+            }
+
+            changed = true;
+            let att_id = matched
+                .map(|m| m.id.clone())
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            let file_name = url
+                .split('?')
+                .next()
+                .and_then(|clean| clean.rsplit('/').next())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string());
+
+            tx.execute(
+                "INSERT INTO report_ocr_attachments (
+                    id, report_id, patient_id, attachment_index, file_url, file_name,
+                    status, ocr_text, page_count, error_message, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', NULL, 0, NULL, ?7)
+                 ON CONFLICT(report_id, attachment_index) DO UPDATE SET
+                    patient_id = excluded.patient_id,
+                    file_url = excluded.file_url,
+                    file_name = excluded.file_name,
+                    status = 'pending',
+                    ocr_text = NULL,
+                    page_count = 0,
+                    error_message = NULL,
+                    updated_at = excluded.updated_at",
+                params![att_id, report_id, patient_id, idx_i32, url, file_name, now],
+            )?;
+        }
+
+        if changed {
+            Self::sync_record_ocr_from_attachments(&tx, report_id, patient_id, &now)?;
+        }
+
+        let record = Self::query_record_with_conn(&tx, report_id)?;
+        let attachments = Self::query_attachments_with_conn(&tx, report_id)?;
+        tx.commit()?;
+        Ok(ReportAiDetail { record, attachments })
+    }
+
+    pub fn upsert_report_ocr_attachment(
+        &self,
+        input: &SaveReportOcrAttachmentInput,
+    ) -> Result<ReportOcrAttachment, Box<dyn std::error::Error>> {
+        let mut conn = self.connection.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = Self::now_iso();
+
+        let existing_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM report_ocr_attachments WHERE report_id = ?1 AND attachment_index = ?2",
+                params![input.report_id, input.attachment_index],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let att_id = existing_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        tx.execute(
+            "INSERT INTO report_ocr_attachments (
+                id, report_id, patient_id, attachment_index, file_url, file_name,
+                status, ocr_text, page_count, error_message, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(report_id, attachment_index) DO UPDATE SET
+                patient_id = excluded.patient_id,
+                file_url = excluded.file_url,
+                file_name = COALESCE(excluded.file_name, report_ocr_attachments.file_name),
+                status = excluded.status,
+                ocr_text = CASE WHEN excluded.status = 'completed' THEN excluded.ocr_text ELSE report_ocr_attachments.ocr_text END,
+                page_count = CASE WHEN excluded.status = 'completed' THEN excluded.page_count ELSE report_ocr_attachments.page_count END,
+                error_message = excluded.error_message,
+                updated_at = excluded.updated_at",
+            params![
+                att_id,
+                input.report_id,
+                input.patient_id,
+                input.attachment_index,
+                input.file_url,
+                input.file_name,
+                input.status,
+                input.ocr_text,
+                input.page_count,
+                input.error_message,
+                now,
+            ],
+        )?;
+
+        Self::sync_record_ocr_from_attachments(&tx, &input.report_id, &input.patient_id, &now)?;
+
+        let saved = tx.query_row(
+            "SELECT id, report_id, patient_id, attachment_index, file_url, file_name,
+                    status, ocr_text, page_count, error_message, updated_at
+             FROM report_ocr_attachments WHERE report_id = ?1 AND attachment_index = ?2",
+            params![input.report_id, input.attachment_index],
+            Self::map_report_attachment,
+        )?;
+
+        tx.commit()?;
+        Ok(saved)
+    }
+
+    pub fn upsert_report_ai_record(
+        &self,
+        input: &SaveReportAiRecordInput,
+    ) -> Result<ReportAiRecord, Box<dyn std::error::Error>> {
+        let mut conn = self.connection.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = Self::now_iso();
+        let existing = Self::query_record_with_conn(&tx, &input.report_id)?;
+
+        let merged = match existing {
+            Some(prev) => ReportAiRecord {
+                report_id: input.report_id.clone(),
+                patient_id: input.patient_id.clone(),
+                report_name: input.report_name.clone().or(prev.report_name),
+                report_time: input.report_time.clone().or(prev.report_time),
+                medical_org: input.medical_org.clone().or(prev.medical_org),
+                ocr_combined_text: input.ocr_combined_text.clone().or(prev.ocr_combined_text),
+                ocr_status: input.ocr_status.clone().unwrap_or(prev.ocr_status),
+                ocr_updated_at: input.ocr_updated_at.clone().or(prev.ocr_updated_at),
+                custom_prompt: input.custom_prompt.clone().or(prev.custom_prompt),
+                interpretation_text: input.interpretation_text.clone().or(prev.interpretation_text),
+                reasoning_content: input.reasoning_content.clone().or(prev.reasoning_content),
+                interpretation_model: input.interpretation_model.clone().or(prev.interpretation_model),
+                interpretation_updated_at: input
+                    .interpretation_updated_at
+                    .clone()
+                    .or(prev.interpretation_updated_at),
+                created_at: prev.created_at,
+                updated_at: now.clone(),
+            },
+            None => ReportAiRecord {
+                report_id: input.report_id.clone(),
+                patient_id: input.patient_id.clone(),
+                report_name: input.report_name.clone(),
+                report_time: input.report_time.clone(),
+                medical_org: input.medical_org.clone(),
+                ocr_combined_text: input.ocr_combined_text.clone(),
+                ocr_status: input.ocr_status.clone().unwrap_or_else(|| "pending".to_string()),
+                ocr_updated_at: input.ocr_updated_at.clone(),
+                custom_prompt: input.custom_prompt.clone(),
+                interpretation_text: input.interpretation_text.clone(),
+                reasoning_content: input.reasoning_content.clone(),
+                interpretation_model: input.interpretation_model.clone(),
+                interpretation_updated_at: input.interpretation_updated_at.clone(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+        };
+
+        tx.execute(
+            "INSERT INTO report_ai_records (
+                report_id, patient_id, report_name, report_time, medical_org,
+                ocr_combined_text, ocr_status, ocr_updated_at, custom_prompt,
+                interpretation_text, reasoning_content, interpretation_model,
+                interpretation_updated_at, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(report_id) DO UPDATE SET
+                patient_id = excluded.patient_id,
+                report_name = excluded.report_name,
+                report_time = excluded.report_time,
+                medical_org = excluded.medical_org,
+                ocr_combined_text = excluded.ocr_combined_text,
+                ocr_status = excluded.ocr_status,
+                ocr_updated_at = excluded.ocr_updated_at,
+                custom_prompt = excluded.custom_prompt,
+                interpretation_text = excluded.interpretation_text,
+                reasoning_content = excluded.reasoning_content,
+                interpretation_model = excluded.interpretation_model,
+                interpretation_updated_at = excluded.interpretation_updated_at,
+                updated_at = excluded.updated_at",
+            params![
+                merged.report_id,
+                merged.patient_id,
+                merged.report_name,
+                merged.report_time,
+                merged.medical_org,
+                merged.ocr_combined_text,
+                merged.ocr_status,
+                merged.ocr_updated_at,
+                merged.custom_prompt,
+                merged.interpretation_text,
+                merged.reasoning_content,
+                merged.interpretation_model,
+                merged.interpretation_updated_at,
+                merged.created_at,
+                merged.updated_at,
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok(merged)
+    }
 }
 
 #[cfg(test)]
@@ -482,5 +882,113 @@ mod tests {
 
         assert_eq!(ids(&db, 10), vec!["m-0", "m-1", "m-2", "m-3"]);
         assert_eq!(ids(&db, 2), vec!["m-2", "m-3"]);
+    }
+
+    #[test]
+    fn report_ocr_attachments_support_partial_failure_retry_and_overwrite_interpretation() {
+        let db = create_dao();
+        let urls = vec![
+            "https://example.com/p1.jpg".to_string(),
+            "https://example.com/p2.jpg".to_string(),
+        ];
+
+        let init = db.dao.reconcile_report_attachments("rep-100", "pat-1", &urls).unwrap();
+        assert_eq!(init.attachments.len(), 2);
+        assert_eq!(init.record.as_ref().unwrap().ocr_status, "pending");
+
+        // 第 1 个附件识别成功，第 2 个附件失败
+        db.dao
+            .upsert_report_ocr_attachment(&SaveReportOcrAttachmentInput {
+                report_id: "rep-100".to_string(),
+                patient_id: "pat-1".to_string(),
+                attachment_index: 0,
+                file_url: urls[0].clone(),
+                file_name: Some("p1.jpg".to_string()),
+                status: "completed".to_string(),
+                ocr_text: Some("空腹血糖 6.8 mmol/L".to_string()),
+                page_count: 1,
+                error_message: None,
+            })
+            .unwrap();
+        db.dao
+            .upsert_report_ocr_attachment(&SaveReportOcrAttachmentInput {
+                report_id: "rep-100".to_string(),
+                patient_id: "pat-1".to_string(),
+                attachment_index: 1,
+                file_url: urls[1].clone(),
+                file_name: Some("p2.jpg".to_string()),
+                status: "failed".to_string(),
+                ocr_text: None,
+                page_count: 0,
+                error_message: Some("网络超时".to_string()),
+            })
+            .unwrap();
+
+        let partial = db.dao.get_report_ai_detail("rep-100").unwrap();
+        let partial_rec = partial.record.unwrap();
+        assert_eq!(partial_rec.ocr_status, "partial");
+        assert!(partial_rec.ocr_combined_text.unwrap().contains("空腹血糖 6.8 mmol/L"));
+        assert_eq!(partial.attachments[1].status, "failed");
+
+        // 重试第 2 个附件成功后，状态变为 completed 且按顺序拼接
+        db.dao
+            .upsert_report_ocr_attachment(&SaveReportOcrAttachmentInput {
+                report_id: "rep-100".to_string(),
+                patient_id: "pat-1".to_string(),
+                attachment_index: 1,
+                file_url: urls[1].clone(),
+                file_name: Some("p2.jpg".to_string()),
+                status: "completed".to_string(),
+                ocr_text: Some("甘油三酯 2.4 mmol/L".to_string()),
+                page_count: 1,
+                error_message: None,
+            })
+            .unwrap();
+
+        let done = db.dao.get_report_ai_detail("rep-100").unwrap();
+        let done_rec = done.record.unwrap();
+        assert_eq!(done_rec.ocr_status, "completed");
+        let combined = done_rec.ocr_combined_text.unwrap();
+        assert!(combined.find("空腹血糖").unwrap() < combined.find("甘油三酯").unwrap());
+
+        // 保存并覆盖解读文本，不影响已有 OCR 识别结果
+        db.dao
+            .upsert_report_ai_record(&SaveReportAiRecordInput {
+                report_id: "rep-100".to_string(),
+                patient_id: "pat-1".to_string(),
+                report_name: Some("年度体检".to_string()),
+                report_time: Some("2026-11-20".to_string()),
+                medical_org: Some("仁爱体检".to_string()),
+                ocr_combined_text: None,
+                ocr_status: None,
+                ocr_updated_at: None,
+                custom_prompt: Some("重点看血糖血脂".to_string()),
+                interpretation_text: Some("初版解读".to_string()),
+                reasoning_content: Some("思考过程".to_string()),
+                interpretation_model: Some("deepseek-flash".to_string()),
+                interpretation_updated_at: Some("2026-11-30T08:00:00Z".to_string()),
+            })
+            .unwrap();
+        let overwritten = db.dao
+            .upsert_report_ai_record(&SaveReportAiRecordInput {
+                report_id: "rep-100".to_string(),
+                patient_id: "pat-1".to_string(),
+                report_name: None,
+                report_time: None,
+                medical_org: None,
+                ocr_combined_text: None,
+                ocr_status: None,
+                ocr_updated_at: None,
+                custom_prompt: None,
+                interpretation_text: Some("医生修改后的解读".to_string()),
+                reasoning_content: None,
+                interpretation_model: None,
+                interpretation_updated_at: Some("2026-11-30T08:05:00Z".to_string()),
+            })
+            .unwrap();
+
+        assert_eq!(overwritten.interpretation_text.as_deref(), Some("医生修改后的解读"));
+        assert!(overwritten.ocr_combined_text.unwrap().contains("甘油三酯 2.4 mmol/L"));
+        assert_eq!(db.dao.list_report_ai_summaries("pat-1").unwrap().len(), 1);
     }
 }

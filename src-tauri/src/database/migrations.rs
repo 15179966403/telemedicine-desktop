@@ -66,6 +66,15 @@ impl MigrationManager {
             disable_foreign_keys: false,
         });
 
+        // 体检报告 AI OCR 识别与解读存储，并迁移旧模型标识为 deepseek-flash
+        migrations.insert(6, Migration {
+            version: 6,
+            description: "Medical report AI OCR and interpretation storage".to_string(),
+            up_sql: include_str!("../../migrations/006_medical_report_ai.sql").to_string(),
+            down_sql: "DROP TABLE IF EXISTS report_ocr_attachments; DROP TABLE IF EXISTS report_ai_records;".to_string(),
+            disable_foreign_keys: false,
+        });
+
         Self { migrations }
     }
 
@@ -310,5 +319,38 @@ mod tests {
         // 审计记录本身保留（工具名、医生的操作），对话记录不受影响
         let audits: i64 = count(&conn, "SELECT COUNT(*) FROM ai_tool_audit_records");
         assert_eq!(audits, 1);
+    }
+
+    #[test]
+    fn migration_6_creates_report_tables_and_upgrades_legacy_model_names() {
+        let (_dir, conn) = open_db();
+        let manager = MigrationManager::new();
+        manager.run_migrations_up_to(&conn, 5).unwrap();
+
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('deepseek_model', 'deepseek-chat')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ai_sessions (id, patient_id, title, model) VALUES ('s-old', 'p-old', '测试', 'deepseek-reasoner')",
+            [],
+        )
+        .unwrap();
+
+        manager.run_migrations(&conn).unwrap();
+
+        let configured_model: String = conn
+            .query_row("SELECT value FROM app_settings WHERE key = 'deepseek_model'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(configured_model, "deepseek-flash");
+
+        let session_model: String = conn
+            .query_row("SELECT model FROM ai_sessions WHERE id = 's-old'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(session_model, "deepseek-flash");
+
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'report_ai_records'"), 1);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'report_ocr_attachments'"), 1);
     }
 }

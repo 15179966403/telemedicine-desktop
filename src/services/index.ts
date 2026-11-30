@@ -6,7 +6,17 @@ export { FileService } from './fileService'
 export { WindowService } from './windowService'
 
 // 问诊服务
-export { AIService, aiService } from './ai/aiService'
+export {
+  AIService,
+  aiService,
+  DEFAULT_MODEL,
+  DEFAULT_BASE_URL,
+  normalizeModelName,
+} from './ai/aiService'
+export {
+  buildCombinedOcrText,
+  buildReportInterpretationMessages,
+} from './ai/reportInterpretation'
 export { ToolSandbox, toolSandbox } from './ai/toolSandbox'
 export { IdempotencyService, idempotencyService } from './ai/idempotencyService'
 export { ContextCompressor, contextCompressor } from './ai/contextCompressor'

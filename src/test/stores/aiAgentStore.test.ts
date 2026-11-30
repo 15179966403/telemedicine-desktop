@@ -24,7 +24,10 @@ const sandbox = vi.hoisted(() => ({
   executeToolCall: vi.fn(),
 }))
 
-vi.mock('@/services/ai/aiService', () => ({ aiService: mocks }))
+vi.mock('@/services/ai/aiService', () => ({
+  aiService: mocks,
+  DEFAULT_MODEL: 'deepseek-flash',
+}))
 vi.mock('@/services/ai/idempotencyService', () => ({ idempotencyService: idempotency }))
 vi.mock('@/services/ai/toolSandbox', () => ({ toolSandbox: sandbox }))
 vi.mock('@/services/ai/contextCompressor', () => ({
@@ -53,7 +56,7 @@ function sessionFor(id: string, name: string): AiSession {
     id: `db-${id}`,
     patient_id: id,
     title: `${name} 的专属健康助理`,
-    model: 'deepseek-chat',
+    model: 'deepseek-flash',
     created_at: '2026-11-25T01:00:00.000Z',
     updated_at: '2026-11-25T01:00:00.000Z',
   }
