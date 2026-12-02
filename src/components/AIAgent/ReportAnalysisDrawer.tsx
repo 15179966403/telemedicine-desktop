@@ -3,8 +3,9 @@
 // 流程：
 // 1. 选择客户的体检报告（可随时点击“查看报告原件”核对图片/PDF）
 // 2. 按附件顺序调用 DeepSeek OCR 接口并持久化到本地 SQLite，失败支持仅重试失败附件
-// 3. 医生填写补充要求后主动触发解读（默认启用深度思考，末尾不附带提示语）
-// 4. 在多行文本域中核对修改，覆盖保存至本地 SQLite，并一键复制微信友好纯文本发群
+// 3. 可点击“放大核对与修正”打开左原件右可视化表格分屏弹窗，逐份校对并保存至本地 SQLite
+// 4. 医生填写补充要求后主动触发解读（默认启用深度思考，末尾不附带提示语）
+// 5. 在多行文本域中核对修改，覆盖保存至本地 SQLite，并一键复制微信友好纯文本发群
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import {
   Drawer,
@@ -39,11 +40,14 @@ import {
   BulbOutlined,
   KeyOutlined,
   RedoOutlined,
+  SplitCellsOutlined,
 } from '@ant-design/icons'
 import { patientService } from '@/services/patientService'
 import { aiService, DEFAULT_MODEL } from '@/services/ai/aiService'
 import { buildReportInterpretationMessages } from '@/services/ai/reportInterpretation'
 import { MedicalReportPreviewModal } from '@/components/MedicalReportPreviewModal'
+import { OcrVerifyModal } from './OcrVerifyModal'
+import { InterpretationVerifyModal } from './InterpretationVerifyModal'
 import { API_BASE_URL } from '@/utils/constants'
 import { normalizeReportFileUrls, resolveRemoteFileUrl } from '@/utils/helpers'
 import type {
@@ -113,7 +117,6 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
   const [loadingDetail, setLoadingDetail] = useState(false)
   const [attachments, setAttachments] = useState<ReportOcrAttachment[]>([])
   const [ocrText, setOcrText] = useState('')
-  const [ocrDirty, setOcrDirty] = useState(false)
   const [customPrompt, setCustomPrompt] = useState('')
   const [interpretationText, setInterpretationText] = useState('')
   const [interpretationDirty, setInterpretationDirty] = useState(false)
@@ -134,8 +137,11 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
   const stopStreamCleanupRef = useRef<(() => void) | null>(null)
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
-  // 查看原件弹窗
+  // 查看原件弹窗 & 宽屏对照校对弹窗
   const [previewVisible, setPreviewVisible] = useState(false)
+  const [verifyVisible, setVerifyVisible] = useState(false)
+  const [verifyInitialIndex, setVerifyInitialIndex] = useState(0)
+  const [interpretVerifyVisible, setInterpretVerifyVisible] = useState(false)
 
   const selectedReport = useMemo(
     () => reports.find((item) => getReportKey(item) === selectedReportId) || null,
@@ -166,7 +172,6 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
       if (!report || !patientIdStr) {
         setAttachments([])
         setOcrText('')
-        setOcrDirty(false)
         setCustomPrompt('')
         setInterpretationText('')
         setInterpretationDirty(false)
@@ -189,7 +194,6 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
         )
         setAttachments(detail.attachments || [])
         setOcrText(detail.record?.ocr_combined_text || '')
-        setOcrDirty(false)
         setCustomPrompt(detail.record?.custom_prompt || '')
         setInterpretationText(detail.record?.interpretation_text || '')
         setInterpretationDirty(false)
@@ -281,6 +285,8 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
       setIsRecognizing(false)
       setRecognizingIndex(null)
       setOcrProgress(null)
+      setVerifyVisible(false)
+      setInterpretVerifyVisible(false)
     }
     // 仅在抽屉打开、客户变化或目标报告变化时初始化
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -378,7 +384,6 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
           const latest = await aiService.getReportAiDetail(reportIdStr)
           setAttachments(latest.attachments || [])
           setOcrText(latest.record?.ocr_combined_text || '')
-          setOcrDirty(false)
           await refreshSummaries()
         } catch (err: unknown) {
           failCount++
@@ -411,7 +416,59 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
     message.info('正在等待当前附件完成后停止...')
   }
 
-  const handleSaveOcrText = async () => {
+  const openVerifyModal = (index = 0) => {
+    setVerifyInitialIndex(index)
+    setVerifyVisible(true)
+  }
+
+  const handleSaveOcrAttachment = async (
+    attachment: ReportOcrAttachment,
+    updatedText: string
+  ) => {
+    if (!selectedReport || !patientIdStr) return
+    const reportIdStr = getReportKey(selectedReport)
+    if (!reportIdStr) return
+    setSavingRecord(true)
+    try {
+      const nextStatus =
+        updatedText.trim() || attachment.status === 'completed'
+          ? 'completed'
+          : attachment.status
+
+      await aiService.saveReportOcrAttachment({
+        report_id: reportIdStr,
+        patient_id: patientIdStr,
+        attachment_index: attachment.attachment_index,
+        file_url: attachment.file_url,
+        file_name: attachment.file_name,
+        status: nextStatus,
+        ocr_text: updatedText,
+        page_count: attachment.page_count > 0 ? attachment.page_count : 1,
+        error_message: nextStatus === 'completed' ? null : attachment.error_message ?? null,
+      })
+
+      await aiService.saveReportAiRecord({
+        report_id: reportIdStr,
+        patient_id: patientIdStr,
+        report_name: selectedReport.reportName || selectedReport.alias || '体检报告',
+        report_time: selectedReport.reportTime || selectedReport.uploadTime || null,
+        medical_org: selectedReport.medicalOrg || null,
+      })
+
+      const latest = await aiService.getReportAiDetail(reportIdStr)
+      setAttachments(latest.attachments || [])
+      setOcrText(latest.record?.ocr_combined_text || '')
+      await refreshSummaries()
+      message.success(`附件 ${attachment.attachment_index + 1} 识别结果已保存`)
+    } catch (err: unknown) {
+      message.error(`保存附件校对结果失败: ${err instanceof Error ? err.message : String(err)}`)
+      throw err
+    } finally {
+      setSavingRecord(false)
+    }
+  }
+
+  const handleSaveOcrCombinedText = async (updatedText: string) => {
     if (!selectedReport || !patientIdStr) return
     const reportIdStr = getReportKey(selectedReport)
     setSavingRecord(true)
@@ -422,14 +479,15 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
         report_name: selectedReport.reportName || selectedReport.alias || '体检报告',
         report_time: selectedReport.reportTime || selectedReport.uploadTime || null,
         medical_org: selectedReport.medicalOrg || null,
-        ocr_combined_text: ocrText,
+        ocr_combined_text: updatedText,
         ocr_updated_at: new Date().toISOString(),
       })
-      setOcrDirty(false)
+      setOcrText(updatedText)
       await refreshSummaries()
       message.success('识别文本已保存')
     } catch (err: unknown) {
       message.error(`保存识别文本失败: ${err instanceof Error ? err.message : String(err)}`)
+      throw err
     } finally {
       setSavingRecord(false)
     }
@@ -445,10 +503,10 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
         updatedAt?: string
         silent?: boolean
       }
-    ) => {
-      if (!selectedReport || !patientIdStr) return
+    ): Promise<boolean> => {
+      if (!selectedReport || !patientIdStr) return false
       const reportIdStr = getReportKey(selectedReport)
-      if (!reportIdStr) return
+      if (!reportIdStr) return false
 
       setSavingRecord(true)
       try {
@@ -459,7 +517,6 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
           report_name: selectedReport.reportName || selectedReport.alias || '体检报告',
           report_time: selectedReport.reportTime || selectedReport.uploadTime || null,
           medical_org: selectedReport.medicalOrg || null,
-          ocr_combined_text: ocrDirty ? ocrText : undefined,
           custom_prompt: opts?.prompt !== undefined ? opts.prompt : customPrompt,
           interpretation_text: textToSave,
           reasoning_content: opts?.reasoning !== undefined ? opts.reasoning : reasoningContent,
@@ -467,14 +524,15 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
           interpretation_updated_at: now,
         })
         setInterpretationDirty(false)
-        setOcrDirty(false)
         setInterpretationUpdatedAt(saved.interpretation_updated_at || now)
         await refreshSummaries()
         if (!opts?.silent) {
           message.success('解读文本已保存至本地数据库')
         }
+        return true
       } catch (err: unknown) {
         message.error(`保存解读文本失败: ${err instanceof Error ? err.message : String(err)}`)
+        return false
       } finally {
         setSavingRecord(false)
       }
@@ -482,13 +540,30 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
     [
       selectedReport,
       patientIdStr,
-      ocrDirty,
-      ocrText,
       customPrompt,
       reasoningContent,
       interpretationModel,
       refreshSummaries,
     ]
+  )
+
+  const openInterpretVerifyModal = () => {
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current)
+      autoSaveTimerRef.current = null
+    }
+    setInterpretVerifyVisible(true)
+  }
+
+  const handleSaveInterpretationFromModal = useCallback(
+    async (nextText: string, opts?: { silent?: boolean }): Promise<boolean> => {
+      const ok = await persistInterpretation(nextText, opts)
+      if (ok) {
+        setInterpretationText(nextText)
+      }
+      return ok
+    },
+    [persistInterpretation]
   )
 
   // 文本域手动修改后的自动防抖保存
@@ -635,7 +710,7 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
       message.warning('当前没有可复制的解读内容')
       return
     }
-    if (interpretationDirty || ocrDirty) {
+    if (interpretationDirty) {
       await persistInterpretation(interpretationText, { silent: true })
     }
     await navigator.clipboard.writeText(text)
@@ -897,25 +972,37 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
                               </Text>
                             </Space>
 
-                            {isCurrent ? (
-                              <Tag color="processing" style={{ margin: 0 }}>
-                                识别中...
-                              </Tag>
-                            ) : att.status === 'completed' ? (
-                              <Tag icon={<CheckCircleOutlined />} color="success" style={{ margin: 0 }}>
-                                已识别{att.page_count > 0 ? ` · ${att.page_count}页` : ''}
-                              </Tag>
-                            ) : att.status === 'failed' ? (
-                              <Tooltip title={att.error_message || '识别失败'}>
-                                <Tag icon={<CloseCircleOutlined />} color="error" style={{ margin: 0 }}>
-                                  失败（可重试）
+                            <Space size={4} style={{ flexShrink: 0 }}>
+                              {isCurrent ? (
+                                <Tag color="processing" style={{ margin: 0 }}>
+                                  识别中...
                                 </Tag>
-                              </Tooltip>
-                            ) : (
-                              <Tag icon={<ClockCircleOutlined />} color="default" style={{ margin: 0 }}>
-                                待识别
-                              </Tag>
-                            )}
+                              ) : att.status === 'completed' ? (
+                                <Tag icon={<CheckCircleOutlined />} color="success" style={{ margin: 0 }}>
+                                  已识别{att.page_count > 0 ? ` · ${att.page_count}页` : ''}
+                                </Tag>
+                              ) : att.status === 'failed' ? (
+                                <Tooltip title={att.error_message || '识别失败'}>
+                                  <Tag icon={<CloseCircleOutlined />} color="error" style={{ margin: 0 }}>
+                                    失败（可重试）
+                                  </Tag>
+                                </Tooltip>
+                              ) : (
+                                <Tag icon={<ClockCircleOutlined />} color="default" style={{ margin: 0 }}>
+                                  待识别
+                                </Tag>
+                              )}
+                              {!isRecognizing && !isGenerating && (
+                                <Button
+                                  type="link"
+                                  size="small"
+                                  style={{ padding: '0 4px', height: 20, fontSize: 12 }}
+                                  onClick={() => openVerifyModal(att.attachment_index)}
+                                >
+                                  校对
+                                </Button>
+                              )}
+                            </Space>
                           </div>
                         )
                       })}
@@ -980,52 +1067,84 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
                     )}
                   </Space>
 
-                  {/* 识别正文折叠核对 */}
-                  <Collapse
-                    size="small"
-                    items={[
-                      {
-                        key: 'ocr-text',
-                        label: (
-                          <Space>
-                            <span>识别正文核对（可手动微调）</span>
-                            {ocrText.trim() ? (
-                              <Tag color="success">{ocrText.trim().length} 字</Tag>
-                            ) : (
-                              <Tag>暂无正文</Tag>
-                            )}
-                          </Space>
-                        ),
-                        children: (
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                            <TextArea
-                              rows={7}
-                              value={ocrText}
-                              onChange={(e) => {
-                                setOcrText(e.target.value)
-                                setOcrDirty(true)
-                              }}
-                              placeholder="点击“开始识别报告”后，识别结果将自动保存在这里；如发现个别错字也可手动修正。"
-                              style={{ fontSize: 12, lineHeight: 1.6 }}
-                            />
-                            {ocrDirty && (
-                              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                                <Button
-                                  size="small"
-                                  type="primary"
-                                  icon={<SaveOutlined />}
-                                  loading={savingRecord}
-                                  onClick={handleSaveOcrText}
-                                >
-                                  保存识别正文
-                                </Button>
-                              </div>
-                            )}
-                          </div>
-                        ),
-                      },
-                    ]}
-                  />
+                  {/* 识别正文概览与宽屏对照修正入口 */}
+                  <div
+                    style={{
+                      border: '1px solid #e2e8f0',
+                      borderRadius: 8,
+                      padding: '10px 12px',
+                      background: '#f8fafc',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: 8,
+                      }}
+                    >
+                      <Space size={6}>
+                        <Text strong style={{ fontSize: 13 }}>
+                          识别正文核对
+                        </Text>
+                        {ocrText.trim() ? (
+                          <Tag color="success" style={{ margin: 0 }}>
+                            {ocrText.trim().length} 字
+                          </Tag>
+                        ) : (
+                          <Tag style={{ margin: 0 }}>暂无正文</Tag>
+                        )}
+                      </Space>
+                    </div>
+
+                    {ocrText.trim() ? (
+                      <div
+                        style={{
+                          fontSize: 12,
+                          lineHeight: 1.55,
+                          color: '#475569',
+                          background: '#fff',
+                          border: '1px solid #e2e8f0',
+                          borderRadius: 6,
+                          padding: '6px 8px',
+                          maxHeight: 68,
+                          overflow: 'hidden',
+                          display: '-webkit-box',
+                          WebkitLineClamp: 3,
+                          WebkitBoxOrient: 'vertical',
+                          whiteSpace: 'pre-wrap',
+                          wordBreak: 'break-word',
+                        }}
+                      >
+                        {ocrText.trim()}
+                      </div>
+                    ) : (
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        完成 OCR 识别后，可打开左右分屏窗口，边看报告原件边可视化核对与修改指标表格。
+                      </Text>
+                    )}
+
+                    <Button
+                      type="default"
+                      block
+                      icon={<SplitCellsOutlined />}
+                      disabled={
+                        isRecognizing ||
+                        isGenerating ||
+                        (attachments.length === 0 && !ocrText.trim())
+                      }
+                      onClick={() => {
+                        const firstDone = attachments.find((a) => a.status === 'completed')
+                        openVerifyModal(firstDone ? firstDone.attachment_index : 0)
+                      }}
+                    >
+                      放大核对与修正（左原件右排版）
+                    </Button>
+                  </div>
 
                   {/* 第二步：医生补充要求与主动生成 */}
                   <div style={{ borderTop: '1px solid #f0f0f0', paddingTop: 12 }}>
@@ -1119,9 +1238,16 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
                 </div>
                 <Space>
                   <Button
+                    icon={<SplitCellsOutlined />}
+                    disabled={isGenerating || !interpretationText.trim()}
+                    onClick={openInterpretVerifyModal}
+                  >
+                    对照原件审改
+                  </Button>
+                  <Button
                     icon={<SaveOutlined />}
                     loading={savingRecord}
-                    disabled={isGenerating || (!interpretationDirty && !ocrDirty)}
+                    disabled={isGenerating || !interpretationDirty}
                     onClick={() => persistInterpretation(interpretationText)}
                   >
                     保存修改
@@ -1204,6 +1330,36 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
         report={selectedReport}
         onClose={() => setPreviewVisible(false)}
         zIndex={1200}
+      />
+
+      {/* OCR 宽屏分屏对照校对弹窗（左原件预览 + 右所见即所得表格/Markdown 编辑器） */}
+      <OcrVerifyModal
+        visible={verifyVisible}
+        report={selectedReport}
+        attachments={attachments}
+        combinedOcrText={ocrText}
+        saving={savingRecord}
+        initialAttachmentIndex={verifyInitialIndex}
+        onSaveAttachment={handleSaveOcrAttachment}
+        onSaveCombinedText={handleSaveOcrCombinedText}
+        onClose={() => setVerifyVisible(false)}
+        zIndex={1220}
+      />
+
+      {/* AI 解读对照原件审改弹窗（左原件自由翻阅 + 右微信群纯文本编辑） */}
+      <InterpretationVerifyModal
+        visible={interpretVerifyVisible}
+        report={selectedReport}
+        interpretationText={interpretationText}
+        reasoningContent={reasoningContent}
+        ocrText={ocrText}
+        interpretationModel={interpretationModel}
+        interpretationUpdatedAt={interpretationUpdatedAt}
+        hasUnsavedChanges={interpretationDirty}
+        saving={savingRecord}
+        onSave={handleSaveInterpretationFromModal}
+        onClose={() => setInterpretVerifyVisible(false)}
+        zIndex={1220}
       />
     </>
   )

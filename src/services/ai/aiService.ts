@@ -12,7 +12,9 @@ import type {
   ReportAiDetail,
   ReportOcrAttachment,
   SaveReportAiRecordInput,
+  SaveReportOcrAttachmentInput,
 } from '@/types'
+import { buildCombinedOcrText } from './reportInterpretation'
 import { API_BASE_URL, STORAGE_KEYS as APP_STORAGE_KEYS } from '@/utils/constants'
 import { useAuthStore } from '@/stores/authStore'
 
@@ -930,6 +932,81 @@ export class AIService {
     }
 
     throw new Error('当前为浏览器调试模式，DeepSeek OCR 接口需在桌面客户端环境下调用')
+  }
+
+  async saveReportOcrAttachment(
+    input: SaveReportOcrAttachmentInput
+  ): Promise<ReportOcrAttachment> {
+    if (isTauriEnvironment()) {
+      return await safeInvoke<ReportOcrAttachment>(
+        'ai_save_report_ocr_attachment',
+        { input },
+        5000
+      )
+    }
+
+    const allAtts = readJson<Record<string, ReportOcrAttachment[]>>(
+      STORAGE_KEYS.REPORT_ATTACHMENTS,
+      {}
+    )
+    const now = new Date().toISOString()
+    const list = (allAtts[input.report_id] || []).slice()
+    const existingIdx = list.findIndex(
+      (item) => item.attachment_index === input.attachment_index
+    )
+    const prevAtt = existingIdx >= 0 ? list[existingIdx] : undefined
+
+    const saved: ReportOcrAttachment = {
+      id: prevAtt?.id || `att_${input.report_id}_${input.attachment_index}`,
+      report_id: input.report_id,
+      patient_id: input.patient_id,
+      attachment_index: input.attachment_index,
+      file_url: input.file_url,
+      file_name: input.file_name ?? prevAtt?.file_name ?? null,
+      status: input.status,
+      ocr_text:
+        input.status === 'completed'
+          ? input.ocr_text ?? null
+          : prevAtt?.ocr_text ?? null,
+      page_count:
+        input.status === 'completed'
+          ? input.page_count
+          : prevAtt?.page_count ?? 0,
+      error_message: input.error_message ?? null,
+      updated_at: now,
+    }
+
+    if (existingIdx >= 0) {
+      list[existingIdx] = saved
+    } else {
+      list.push(saved)
+    }
+    list.sort((a, b) => a.attachment_index - b.attachment_index)
+    allAtts[input.report_id] = list
+    localStorage.setItem(STORAGE_KEYS.REPORT_ATTACHMENTS, JSON.stringify(allAtts))
+
+    const completedCount = list.filter((a) => a.status === 'completed').length
+    const failedCount = list.filter((a) => a.status === 'failed').length
+    const ocrStatus =
+      list.length === 0
+        ? 'pending'
+        : completedCount === list.length
+          ? 'completed'
+          : completedCount > 0
+            ? 'partial'
+            : failedCount > 0
+              ? 'failed'
+              : 'pending'
+
+    await this.saveReportAiRecord({
+      report_id: input.report_id,
+      patient_id: input.patient_id,
+      ocr_combined_text: buildCombinedOcrText(list),
+      ocr_status: ocrStatus,
+      ocr_updated_at: now,
+    })
+
+    return saved
   }
 
   async saveReportAiRecord(input: SaveReportAiRecordInput): Promise<ReportAiRecord> {

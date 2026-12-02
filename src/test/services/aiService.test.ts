@@ -189,3 +189,42 @@ describe('AIService：把降级期间的旧对话搬进数据库', () => {
     expect(store.size).toBe(0)
   })
 })
+
+describe('AIService：单附件 OCR 校对保存', () => {
+  it('调用 ai_save_report_ocr_attachment 保存单个附件结果并保持字段原始格式', async () => {
+    const expected = {
+      id: 'att-0',
+      report_id: 'rep-1',
+      patient_id: 'pat-1',
+      attachment_index: 0,
+      file_url: 'https://example.com/a.jpg',
+      file_name: 'a.jpg',
+      status: 'completed' as const,
+      ocr_text: '| 项目 | 结果 |\n| --- | --- |\n| ALT | 41 |',
+      page_count: 1,
+      error_message: null,
+      updated_at: '2026-12-02T08:00:00Z',
+    }
+    mockedInvoke.mockResolvedValueOnce(expected)
+
+    const service = new AIService()
+    const input = {
+      report_id: 'rep-1',
+      patient_id: 'pat-1',
+      attachment_index: 0,
+      file_url: 'https://example.com/a.jpg',
+      file_name: 'a.jpg',
+      status: 'completed' as const,
+      ocr_text: '| 项目 | 结果 |\n| --- | --- |\n| ALT | 41 |',
+      page_count: 1,
+      error_message: null,
+    }
+
+    const result = await service.saveReportOcrAttachment(input)
+
+    expect(mockedInvoke).toHaveBeenCalledWith('ai_save_report_ocr_attachment', { input })
+    expect(result).toEqual(expected)
+    expect(result.report_id).toBe('rep-1')
+    expect(result.patient_id).toBe('pat-1')
+  })
+})

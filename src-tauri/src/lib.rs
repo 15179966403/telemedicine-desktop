@@ -157,6 +157,7 @@ pub fn run() {
             ai_list_report_ai_summaries,
             ai_reconcile_report_attachments,
             ai_save_report_ai_record,
+            ai_save_report_ocr_attachment,
             ai_ocr_report_attachment,
         ])
         .setup(|app| {

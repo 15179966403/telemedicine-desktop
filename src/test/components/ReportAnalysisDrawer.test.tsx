@@ -11,6 +11,7 @@ const aiMocks = vi.hoisted(() => ({
   recognizeReportAttachment: vi.fn(),
   getReportAiDetail: vi.fn(),
   saveReportAiRecord: vi.fn(),
+  saveReportOcrAttachment: vi.fn(),
   startStreamChat: vi.fn(),
   abortStreamChat: vi.fn(),
 }))
@@ -23,6 +24,14 @@ vi.mock('@/services/ai/aiService', () => ({
 vi.mock('@/components/MedicalReportPreviewModal', () => ({
   MedicalReportPreviewModal: ({ visible, report }: any) =>
     visible ? <div data-testid="mock-preview-modal">原件预览:{report?.reportName}</div> : null,
+  ReportAttachmentViewer: ({ visible, activeIndex = 0, report }: any) =>
+    visible ? (
+      <div data-testid="mock-attachment-viewer">
+        原件视图:{report?.reportName}:附件{activeIndex + 1}
+      </div>
+    ) : null,
+  extractFileExtensionLabel: (url: string) =>
+    url.toLowerCase().includes('.pdf') ? 'PDF' : 'JPG',
 }))
 
 import { ReportAnalysisDrawer } from '@/components/AIAgent/ReportAnalysisDrawer'
@@ -257,5 +266,154 @@ describe('ReportAnalysisDrawer：识别、局部重试、原件查看与深度�
         '【报告整体概览】\n张伟您好，本次血糖略偏高，建议先控糖并在两周后复查。'
       )
     })
+  })
+
+  it('点击“放大核对与修正”打开左原件右可视化校对窗，保存附件修改后自动更新识别文本', async () => {
+    const initialDetail: ReportAiDetail = {
+      record: {
+        report_id: 'rep-101',
+        patient_id: 'cust-1',
+        ocr_combined_text:
+          '【附件 1 · img1.jpg】\n| 项目 | 结果 |\n| --- | --- |\n| ALT | 42 |',
+        ocr_status: 'partial',
+        created_at: '2026-11-30T08:00:00Z',
+        updated_at: '2026-11-30T08:00:00Z',
+      },
+      attachments: [
+        makeAttachment(0, 'completed', '| 项目 | 结果 |\n| --- | --- |\n| ALT | 42 |'),
+        makeAttachment(1, 'completed', '心电图正常'),
+      ],
+    }
+    aiMocks.reconcileReportAttachments.mockResolvedValue(initialDetail)
+    aiMocks.saveReportOcrAttachment.mockResolvedValue(
+      makeAttachment(0, 'completed', '| 项目 | 结果 |\n| --- | --- |\n| ALT | 45 |')
+    )
+    aiMocks.getReportAiDetail.mockResolvedValue({
+      record: {
+        report_id: 'rep-101',
+        patient_id: 'cust-1',
+        ocr_combined_text:
+          '【附件 1 · img1.jpg】\n| 项目 | 结果 |\n| --- | --- |\n| ALT | 45 |\n\n【附件 2 · img2.jpg】\n心电图正常',
+        ocr_status: 'completed',
+        created_at: '2026-11-30T08:00:00Z',
+        updated_at: '2026-11-30T08:01:00Z',
+      },
+      attachments: [
+        makeAttachment(0, 'completed', '| 项目 | 结果 |\n| --- | --- |\n| ALT | 45 |'),
+        makeAttachment(1, 'completed', '心电图正常'),
+      ],
+    })
+
+    render(
+      <ReportAnalysisDrawer
+        visible={true}
+        onClose={vi.fn()}
+        customer={{ id: 'cust-1', customerName: '张伟', mobile: '13900000000' }}
+        reports={[sampleReport]}
+        initialReportId="rep-101"
+      />
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('放大核对与修正（左原件右排版）')).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByText('放大核对与修正（左原件右排版）'))
+
+    await waitFor(() => {
+      expect(screen.getByText('OCR 识别结果对照核对与表格校对')).toBeInTheDocument()
+      expect(screen.getByTestId('mock-attachment-viewer')).toHaveTextContent('附件1')
+    })
+
+    // 切换到 Markdown 源码模式修改数值后点击保存当前附件
+    fireEvent.click(screen.getByText('Markdown 源码'))
+    const sourceArea = document.querySelector('.ocr-md-source-textarea') as HTMLTextAreaElement
+    expect(sourceArea).not.toBeNull()
+    fireEvent.change(sourceArea, {
+      target: { value: '| 项目 | 结果 |\n| --- | --- |\n| ALT | 45 |' },
+    })
+
+    fireEvent.click(screen.getByText('保存当前附件'))
+
+    await waitFor(() => {
+      expect(aiMocks.saveReportOcrAttachment).toHaveBeenCalledWith(
+        expect.objectContaining({
+          report_id: 'rep-101',
+          attachment_index: 0,
+          status: 'completed',
+          ocr_text: '| 项目 | 结果 |\n| --- | --- |\n| ALT | 45 |',
+        })
+      )
+    })
+
+    await waitFor(() => {
+      expect(screen.getByText(/【附件 1 · img1\.jpg】[\s\S]*\| ALT \| 45 \|/)).toBeInTheDocument()
+    })
+  })
+
+  it('点击“对照原件审改”打开左原件右解读分屏弹窗，修改保存后同步更新抽屉文本', async () => {
+    const initialDetail: ReportAiDetail = {
+      record: {
+        report_id: 'rep-101',
+        patient_id: 'cust-1',
+        ocr_combined_text: '空腹血糖 7.2 mmol/L',
+        ocr_status: 'completed',
+        interpretation_text: '【报告整体概览】\n初版解读内容。',
+        reasoning_content: '血糖略超标',
+        interpretation_model: 'deepseek-flash',
+        interpretation_updated_at: '2026-12-01T10:00:00Z',
+        created_at: '2026-11-30T08:00:00Z',
+        updated_at: '2026-12-01T10:00:00Z',
+      },
+      attachments: [
+        makeAttachment(0, 'completed', '空腹血糖 7.2 mmol/L'),
+        makeAttachment(1, 'completed', '血脂正常'),
+      ],
+    }
+    aiMocks.reconcileReportAttachments.mockResolvedValue(initialDetail)
+
+    render(
+      <ReportAnalysisDrawer
+        visible={true}
+        onClose={vi.fn()}
+        customer={{ id: 'cust-1', customerName: '张伟', mobile: '13900000000' }}
+        reports={[sampleReport]}
+        initialReportId="rep-101"
+      />
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('对照原件审改')).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByText('对照原件审改'))
+
+    await waitFor(() => {
+      expect(screen.getByText('AI 解读对照原件审改')).toBeInTheDocument()
+      expect(screen.getByTestId('mock-attachment-viewer')).toHaveTextContent('2026年度常规体检报告')
+    })
+
+    const modalEditor = screen.getByPlaceholderText(/AI 生成的体检报告解读将在此展示/) as HTMLTextAreaElement
+    fireEvent.change(modalEditor, {
+      target: { value: '【报告整体概览】\n已对照原件确认：空腹血糖 7.2 mmol/L，建议控糖。' },
+    })
+
+    fireEvent.click(screen.getByText('保存并一键复制微信文本'))
+
+    await waitFor(() => {
+      expect(aiMocks.saveReportAiRecord).toHaveBeenCalledWith(
+        expect.objectContaining({
+          report_id: 'rep-101',
+          interpretation_text: '【报告整体概览】\n已对照原件确认：空腹血糖 7.2 mmol/L，建议控糖。',
+        })
+      )
+      expect(navigator.clipboard.writeText).toHaveBeenCalledWith(
+        '【报告整体概览】\n已对照原件确认：空腹血糖 7.2 mmol/L，建议控糖。'
+      )
+    })
+
+    // 抽屉里的解读文本域应已同步为最新保存后的内容
+    const drawerEditor = screen.getByPlaceholderText(/生成后的体检报告解读将呈现在这里/) as HTMLTextAreaElement
+    expect(drawerEditor.value).toBe('【报告整体概览】\n已对照原件确认：空腹血糖 7.2 mmol/L，建议控糖。')
   })
 })

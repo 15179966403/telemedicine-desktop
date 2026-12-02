@@ -150,6 +150,18 @@ export interface ReportAiDetail {
   attachments: ReportOcrAttachment[]
 }
 
+export interface SaveReportOcrAttachmentInput {
+  report_id: string
+  patient_id: string
+  attachment_index: number
+  file_url: string
+  file_name?: string | null
+  status: AttachmentOcrStatus
+  ocr_text?: string | null
+  page_count: number
+  error_message?: string | null
+}
+
 export interface SaveReportAiRecordInput {
   report_id: string
   patient_id: string

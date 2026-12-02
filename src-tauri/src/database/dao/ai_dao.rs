@@ -990,5 +990,31 @@ mod tests {
         assert_eq!(overwritten.interpretation_text.as_deref(), Some("医生修改后的解读"));
         assert!(overwritten.ocr_combined_text.unwrap().contains("甘油三酯 2.4 mmol/L"));
         assert_eq!(db.dao.list_report_ai_summaries("pat-1").unwrap().len(), 1);
+
+        // 医生在对照窗手动校对第 1 个已完成附件后，应覆盖该附件正文并自动重拼 ocr_combined_text
+        db.dao
+            .upsert_report_ocr_attachment(&SaveReportOcrAttachmentInput {
+                report_id: "rep-100".to_string(),
+                patient_id: "pat-1".to_string(),
+                attachment_index: 0,
+                file_url: urls[0].clone(),
+                file_name: Some("p1.jpg".to_string()),
+                status: "completed".to_string(),
+                ocr_text: Some("空腹血糖 5.8 mmol/L（已人工核对）".to_string()),
+                page_count: 1,
+                error_message: None,
+            })
+            .unwrap();
+
+        let edited_detail = db.dao.get_report_ai_detail("rep-100").unwrap();
+        assert_eq!(
+            edited_detail.attachments[0].ocr_text.as_deref(),
+            Some("空腹血糖 5.8 mmol/L（已人工核对）")
+        );
+        let edited_rec = edited_detail.record.unwrap();
+        let rebuilt = edited_rec.ocr_combined_text.unwrap();
+        assert!(rebuilt.contains("空腹血糖 5.8 mmol/L（已人工核对）"));
+        assert!(rebuilt.contains("甘油三酯 2.4 mmol/L"));
+        assert_eq!(edited_rec.interpretation_text.as_deref(), Some("医生修改后的解读"));
     }
 }

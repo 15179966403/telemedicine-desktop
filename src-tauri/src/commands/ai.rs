@@ -794,6 +794,15 @@ pub async fn ai_save_report_ai_record(input: SaveReportAiRecordInput) -> Result<
 }
 
 #[tauri::command]
+pub async fn ai_save_report_ocr_attachment(
+    input: SaveReportOcrAttachmentInput,
+) -> Result<ReportOcrAttachment, String> {
+    let dao = AiDao::try_new()?;
+    dao.upsert_report_ocr_attachment(&input)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn ai_ocr_report_attachment(
     request: OcrAttachmentRequest,
 ) -> Result<ReportOcrAttachment, String> {
