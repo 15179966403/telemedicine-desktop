@@ -476,7 +476,30 @@ export const PatientListPage: React.FC = () => {
     }
   }
 
-  // 客户列表表格列定义（根据要求去除身份证号、指标标识、慢病/大病标识、所属单位）
+  // 从服务记录行安全打开客户档案抽屉（避免将服务记录自身的 id 误传为客户档案 id）
+  const openCustomerFromServiceRecord = (record: ServiceRecord) => {
+    const matchedCustomer = record.mobile
+      ? customers.find(c => c.mobile === record.mobile)
+      : undefined
+    if (matchedCustomer) {
+      openCustomerDrawer(matchedCustomer)
+      return
+    }
+    const rawCustomerId = record.customerId
+    openCustomerDrawer({
+      id: rawCustomerId ?? '',
+      customerId: rawCustomerId,
+      customerName: record.userName,
+      mobile: record.mobile,
+      gender: record.gender,
+      age: record.age,
+      topCompanyName: record.topCompanyName,
+      subCompanyName: record.subCompanyName,
+      ownerPhysicianName: record.ownerPhysicianName,
+    })
+  }
+
+  // 客户列表表格列定义（保留高辨识度核心列，移除专属多学科团队）
   const customerColumns: ColumnsType<CustomerRecord> = [
     {
       title: '客户名称',
@@ -510,24 +533,16 @@ export const PatientListPage: React.FC = () => {
       title: '手机号码',
       dataIndex: 'mobile',
       key: 'mobile',
-      width: 140,
-    },
-    {
-      title: '专属多学科团队',
-      key: 'team',
-      width: 180,
-      render: (_, record) => (
-        <div style={{ fontSize: 13 }}>
-          <div>医师: {record.ownerPhysicianName || '-'}</div>
-          <div style={{ color: '#888' }}>健管: {record.ownerCsName || '-'}</div>
-        </div>
+      width: 150,
+      render: text => (
+        <span style={{ fontFamily: 'Consolas, monospace', fontSize: 13 }}>{text || '-'}</span>
       ),
     },
     {
       title: '建档时间',
       dataIndex: 'createTime',
       key: 'createTime',
-      width: 160,
+      width: 170,
       render: text => text || '-',
     },
     {
@@ -559,7 +574,7 @@ export const PatientListPage: React.FC = () => {
     },
   ]
 
-  // 服务记录与到期提醒表格列定义 (参考 serviceExpirationReminder.vue)
+  // 服务记录与到期提醒表格列定义（移除客户标识、剩余天数、专属服务团队，新增进群时间与群名）
   const serviceColumns: ColumnsType<ServiceRecord> = [
     {
       title: '客户名称',
@@ -569,22 +584,7 @@ export const PatientListPage: React.FC = () => {
       render: (text, record) => (
         <span
           className="customer-name-link"
-          onClick={() => {
-            const matchedCustomer = customers.find(c => c.mobile === record.mobile)
-            openCustomerDrawer(
-              matchedCustomer || {
-                id: record.customerId || record.id,
-                customerId: record.customerId,
-                customerName: record.userName,
-                mobile: record.mobile,
-                gender: record.gender,
-                age: record.age,
-                topCompanyName: record.topCompanyName,
-                subCompanyName: record.subCompanyName,
-                ownerPhysicianName: record.ownerPhysicianName,
-              }
-            )
-          }}
+          onClick={() => openCustomerFromServiceRecord(record)}
         >
           {text || '未知客户'}
         </span>
@@ -594,25 +594,36 @@ export const PatientListPage: React.FC = () => {
       title: '联系方式',
       dataIndex: 'mobile',
       key: 'mobile',
-      width: 125,
+      width: 130,
       render: text => <span style={{ fontFamily: 'Consolas, monospace', fontSize: 13 }}>{text || '-'}</span>,
     },
     {
-      title: '客户标识',
-      key: 'customerTag',
-      width: 95,
-      render: (_, record) => {
-        const info = DictService.getInstance().getCustomerLabel(record, recordsTypeOptions)
-        return (
-          <Tag
-            bordered={false}
-            color={info.color}
-            style={{ margin: 0, fontSize: 12, padding: '1px 8px', borderRadius: 4 }}
-          >
-            {info.text}
-          </Tag>
-        )
-      },
+      title: '进群时间 / 群名',
+      dataIndex: 'joinGroupTime',
+      key: 'joinGroupTime',
+      width: 195,
+      render: (joinGroupTime, record) => (
+        <div style={{ fontSize: 12, lineHeight: 1.5 }}>
+          <div style={{ color: joinGroupTime ? '#1f1f1f' : '#8c8c8c', fontWeight: joinGroupTime ? 500 : 400 }}>
+            {joinGroupTime || (record.joinGroupFlag === 1 ? '已进群（未录时间）' : '未进群')}
+          </div>
+          {record.groupChatName && (
+            <div
+              style={{
+                color: '#8c8c8c',
+                fontSize: 11,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+                maxWidth: 175,
+              }}
+              title={record.groupChatName}
+            >
+              群：{record.groupChatName}
+            </div>
+          )}
+        </div>
+      ),
     },
     {
       title: '服务状态',
@@ -624,24 +635,6 @@ export const PatientListPage: React.FC = () => {
         if (status === 3) return <Badge status="success" text="服务中" />
         if (status === 4) return <Badge status="default" text="服务结束" />
         return <Badge status="default" text="未知" />
-      },
-    },
-    {
-      title: '剩余天数',
-      dataIndex: 'remainingDays',
-      key: 'remainingDays',
-      width: 145,
-      render: (days, record) => {
-        const num = Number(days)
-        if (record.status === 4) return <Text type="secondary">已完结</Text>
-        if (isNaN(num)) return <span>{days || '-'}</span>
-        if (num <= 10 && num >= 0) {
-          return <span className="days-badge-urgent">{num} 天 (即将到期)</span>
-        }
-        if (num <= 30 && num >= 0) {
-          return <span className="days-badge-warning">{num} 天</span>
-        }
-        return <span className="days-badge-normal">{num} 天</span>
       },
     },
     {
@@ -687,17 +680,6 @@ export const PatientListPage: React.FC = () => {
       },
     },
     {
-      title: '专属服务团队',
-      key: 'team',
-      width: 135,
-      render: (_, record) => (
-        <div style={{ fontSize: 12, lineHeight: 1.4 }}>
-          <div>医师: {record.ownerPhysicianName || '-'}</div>
-          <div style={{ color: '#8c8c8c' }}>健管: {record.ownerHealthName || '-'}</div>
-        </div>
-      ),
-    },
-    {
       title: '建联 / 方案',
       key: 'connectScheme',
       width: 125,
@@ -731,22 +713,7 @@ export const PatientListPage: React.FC = () => {
             type="link"
             size="small"
             style={{ padding: 0 }}
-            onClick={() => {
-              const matchedCustomer = customers.find(c => c.mobile === record.mobile)
-              openCustomerDrawer(
-                matchedCustomer || {
-                  id: record.customerId || record.id,
-                  customerId: record.customerId,
-                  customerName: record.userName,
-                  mobile: record.mobile,
-                  gender: record.gender,
-                  age: record.age,
-                  topCompanyName: record.topCompanyName,
-                  subCompanyName: record.subCompanyName,
-                  ownerPhysicianName: record.ownerPhysicianName,
-                }
-              )
-            }}
+            onClick={() => openCustomerFromServiceRecord(record)}
           >
             档案
           </Button>
@@ -757,7 +724,7 @@ export const PatientListPage: React.FC = () => {
             icon={<BellOutlined />}
             onClick={() =>
               handleOpenQuickReminder({
-                id: record.id,
+                id: record.customerId ?? '',
                 customerId: record.customerId,
                 customerName: record.userName,
                 mobile: record.mobile,
@@ -915,14 +882,14 @@ export const PatientListPage: React.FC = () => {
                       </Row>
                     </div>
 
-                    {/* 客户主表格（已去除身份证号、指标标识、慢病/大病标识、所属单位） */}
+                    {/* 客户主表格 */}
                     <Table
                       size="middle"
                       columns={customerColumns}
                       dataSource={customers}
                       rowKey={record => String(record.id ?? record.customerId ?? record.mobile)}
                       loading={customerLoading}
-                      scroll={{ x: 1050 }}
+                      scroll={{ x: 820 }}
                       pagination={{
                         current: customerParams.pageNum || 1,
                         pageSize: customerParams.pageSize || 20,
@@ -1051,7 +1018,7 @@ export const PatientListPage: React.FC = () => {
                       dataSource={serviceRecords}
                       rowKey={record => String(record.id ?? record.recordsNumber ?? record.mobile)}
                       loading={serviceLoading}
-                      scroll={{ x: 1400 }}
+                      scroll={{ x: 1240 }}
                       pagination={{
                         current: serviceParams.pageNum || 1,
                         pageSize: serviceParams.pageSize || 20,

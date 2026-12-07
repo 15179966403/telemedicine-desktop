@@ -277,6 +277,19 @@ export const AIAgentWorkspacePage: React.FC = () => {
                         }
                         description={
                           <div style={{ marginTop: 4 }}>
+                            {item.phone && (
+                              <div
+                                style={{
+                                  fontSize: 12,
+                                  color: '#595959',
+                                  fontFamily: 'Consolas, monospace',
+                                  marginBottom: 4,
+                                }}
+                              >
+                                <PhoneOutlined style={{ marginRight: 4, color: '#8c8c8c', fontSize: 11 }} />
+                                {item.phone}
+                              </div>
+                            )}
                             {(item.tags && item.tags.length > 0) ? (
                               <Space size={[0, 4]} wrap>
                                 {item.tags.slice(0, 3).map((tag, idx) => (

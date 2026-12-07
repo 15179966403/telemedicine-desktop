@@ -217,8 +217,8 @@ export class PatientService {
   }> {
     try {
       const queryPayload: Record<string, any> = { pageNum: 1, pageSize: 10 }
-      if (params.id != null) queryPayload.id = params.id
-      if (params.customerId != null) queryPayload.customerId = params.customerId
+      if (params.id != null && params.id !== '') queryPayload.id = params.id
+      if (params.customerId != null && params.customerId !== '') queryPayload.customerId = params.customerId
       if (params.mobile) queryPayload.mobile = params.mobile
 
       const [customerRes, reservationRes] = await Promise.allSettled([
