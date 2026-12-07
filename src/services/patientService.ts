@@ -19,6 +19,7 @@ import type {
   HealthSchemeRecord,
   HealthSchemeQueryParams,
   HealthSchemeDetail,
+  AuditHealthSchemeParams,
 } from '@/types'
 import { PatientCacheService } from './patientCacheService'
 import { API_BASE_URL, STORAGE_KEYS } from '@/utils/constants'
@@ -276,23 +277,31 @@ export class PatientService {
 
   /**
    * 4. 获取客户体检报告列表（对接后台 POST /admin/peCustomer/reportPageList）
-   * 参考 VIPCustomersPreView.vue 中的 reqIndicatorsReportAll
+   * 参考 VIPCustomersPreView.vue 中的 reqIndicatorsReportAll 及 EditScenariosDialog.vue 更换报告
    */
-  async fetchCustomerReports(customerId: string | number): Promise<MedicalReport[]> {
+  async fetchCustomerReports(
+    customerId: string | number,
+    extraParams?: { anyiHealth?: number }
+  ): Promise<MedicalReport[]> {
     if (!customerId || String(customerId).trim() === '' || customerId === 'undefined' || customerId === 'null') {
       console.warn('fetchCustomerReports: 未传入有效的 customerId，拒绝执行无参全表检索')
       return []
     }
 
     try {
+      const payload: Record<string, any> = {
+        customerId,
+        pageNum: 1,
+        pageSize: 999,
+      }
+      if (extraParams?.anyiHealth !== undefined) {
+        payload.anyiHealth = extraParams.anyiHealth
+      }
+
       const res = await fetch(`${API_BASE_URL}/admin/peCustomer/reportPageList`, {
         method: 'POST',
         headers: this.getAuthHeaders(),
-        body: JSON.stringify({
-          customerId,
-          pageNum: 1,
-          pageSize: 999,
-        }),
+        body: JSON.stringify(payload),
       })
 
       if (res.ok) {
@@ -902,6 +911,75 @@ export class PatientService {
       throw new Error(data.msg || '更新健管方案失败')
     } catch (error) {
       console.error('updateHealthSchemeRecord error:', error)
+      throw error instanceof Error ? error : new Error(String(error))
+    }
+  }
+
+  /**
+   * 12.1 健管方案审核提交 (POST /admin/customerHealthSchemeRecord/auditStatus)
+   * 参考 admin-web reportScenariosList.vue reqHealthCustomerRecordAudit
+   */
+  async auditHealthSchemeRecord(
+    params: AuditHealthSchemeParams
+  ): Promise<{ code: number; msg?: string }> {
+    try {
+      const res = await fetch(`${API_BASE_URL}/admin/customerHealthSchemeRecord/auditStatus`, {
+        method: 'POST',
+        headers: this.getAuthHeaders(),
+        body: JSON.stringify(params),
+      })
+
+      if (!res.ok) {
+        throw new Error(`审核健管方案接口异常: HTTP ${res.status}`)
+      }
+
+      const data = await res.json()
+      if (data.code === 200 || data.code === '200') {
+        return data
+      }
+      throw new Error(data.msg || '审核健管方案失败')
+    } catch (error) {
+      console.error('auditHealthSchemeRecord error:', error)
+      throw error instanceof Error ? error : new Error(String(error))
+    }
+  }
+
+  /**
+   * 12.2 上传医师修改后的健管方案文件 (POST /common/public/uploadV2, bucketName=healthScheme)
+   * 参考 admin-web reportScenariosList.vue 医师审核上传配置
+   */
+  async uploadHealthSchemeFile(file: File): Promise<string> {
+    try {
+      const formData = new FormData()
+      formData.append('file', file)
+      formData.append('bucketName', 'healthScheme')
+
+      const authHeaders = this.getAuthHeaders()
+      const headers: Record<string, string> = {}
+      if (authHeaders['Authorization']) {
+        headers['Authorization'] = authHeaders['Authorization']
+      }
+
+      const res = await fetch(`${API_BASE_URL}/common/public/uploadV2`, {
+        method: 'POST',
+        headers,
+        body: formData,
+      })
+
+      if (!res.ok) {
+        throw new Error(`上传方案文件失败: HTTP ${res.status}`)
+      }
+
+      const data = await res.json()
+      if (data.code === 200 || data.code === '200') {
+        const uploadedUrl = data.data?.url || data.url
+        if (uploadedUrl) {
+          return uploadedUrl
+        }
+      }
+      throw new Error(data.msg || '上传方案文件未返回有效地址')
+    } catch (error) {
+      console.error('uploadHealthSchemeFile error:', error)
       throw error instanceof Error ? error : new Error(String(error))
     }
   }

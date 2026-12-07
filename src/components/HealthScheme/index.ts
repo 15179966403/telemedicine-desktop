@@ -3,3 +3,17 @@ export type { EditHealthSchemeModalProps } from './EditHealthSchemeModal'
 
 export { HealthSchemePreviewModal } from './HealthSchemePreviewModal'
 export type { HealthSchemePreviewModalProps } from './HealthSchemePreviewModal'
+
+export { AuditHealthSchemeModal } from './AuditHealthSchemeModal'
+export type { AuditHealthSchemeModalProps } from './AuditHealthSchemeModal'
+
+export {
+  canDoctorOperateScheme,
+  isGxzScheme,
+  getTargetMetricLabel,
+  getSchemeReportTypeLabel,
+  hasReportType3,
+  mapSelectedReportToSchemeItem,
+  partitionHealthSchemeIndicators,
+  normalizeHealthSchemeUpdatePayload,
+} from './healthSchemePayload'

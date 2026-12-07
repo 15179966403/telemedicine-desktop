@@ -37,7 +37,12 @@ import { PatientDetailDrawer } from '@/components/PatientDetailDrawer'
 import { AppointmentCalendar } from '@/components/AppointmentCalendar'
 import { AppointmentModal } from '@/components/AppointmentModal'
 import { ReportStorageSettingModal } from '@/components/ReportStorageSettingModal'
-import { EditHealthSchemeModal, HealthSchemePreviewModal } from '@/components/HealthScheme'
+import {
+  AuditHealthSchemeModal,
+  EditHealthSchemeModal,
+  HealthSchemePreviewModal,
+  canDoctorOperateScheme,
+} from '@/components/HealthScheme'
 import { usePatients, useAuth } from '@/hooks'
 import { DictService, DictItem, PatientService, ReportFileService } from '@/services'
 import type { CustomerRecord, ServiceRecord, HealthSchemeRecord, HealthSchemeQueryParams } from '@/types'
@@ -129,8 +134,10 @@ export const PatientListPage: React.FC = () => {
   // 方案弹窗控制
   const [globalSchemePreview, setGlobalSchemePreview] = useState<HealthSchemeRecord | null>(null)
   const [globalSchemeEdit, setGlobalSchemeEdit] = useState<HealthSchemeRecord | null>(null)
+  const [globalSchemeAudit, setGlobalSchemeAudit] = useState<HealthSchemeRecord | null>(null)
   const [globalPreviewVisible, setGlobalPreviewVisible] = useState(false)
   const [globalEditVisible, setGlobalEditVisible] = useState(false)
+  const [globalAuditVisible, setGlobalAuditVisible] = useState(false)
   const [globalDownloadingSchemeId, setGlobalDownloadingSchemeId] = useState<string | number | null>(null)
 
   // 拉取健管方案全局列表
@@ -1288,15 +1295,16 @@ export const PatientListPage: React.FC = () => {
                         {
                           title: '操作',
                           key: 'action',
-                          width: 220,
+                          width: 280,
                           fixed: 'right',
                           align: 'center',
                           render: (_: any, record: HealthSchemeRecord) => {
                             const isDownloading = globalDownloadingSchemeId === record.id
                             const isRegenerating = record.async === 1
+                            const allowDoctorAction = canDoctorOperateScheme(record.auditStatus)
 
                             return (
-                              <Space size="middle">
+                              <Space size="small" wrap>
                                 <Button
                                   type="link"
                                   size="small"
@@ -1308,7 +1316,7 @@ export const PatientListPage: React.FC = () => {
                                       handleViewCustomerByMobile(record.mobile, name)
                                     } else {
                                       openCustomerDrawer({
-                                        id: record.customerId || record.id,
+                                        id: record.customerId ?? '',
                                         customerId: record.customerId,
                                         customerName: name,
                                         mobile: phone,
@@ -1330,18 +1338,33 @@ export const PatientListPage: React.FC = () => {
                                 >
                                   预览
                                 </Button>
-                                <Button
-                                  type="link"
-                                  size="small"
-                                  style={{ padding: 0 }}
-                                  disabled={isRegenerating}
-                                  onClick={() => {
-                                    setGlobalSchemeEdit(record)
-                                    setGlobalEditVisible(true)
-                                  }}
-                                >
-                                  快速修改
-                                </Button>
+                                {allowDoctorAction && (
+                                  <Button
+                                    type="link"
+                                    size="small"
+                                    style={{ padding: 0 }}
+                                    onClick={() => {
+                                      setGlobalSchemeAudit(record)
+                                      setGlobalAuditVisible(true)
+                                    }}
+                                  >
+                                    医师审核
+                                  </Button>
+                                )}
+                                {allowDoctorAction && (
+                                  <Button
+                                    type="link"
+                                    size="small"
+                                    style={{ padding: 0 }}
+                                    disabled={isRegenerating}
+                                    onClick={() => {
+                                      setGlobalSchemeEdit(record)
+                                      setGlobalEditVisible(true)
+                                    }}
+                                  >
+                                    快速修改
+                                  </Button>
+                                )}
                                 <Button
                                   type="link"
                                   size="small"
@@ -1403,6 +1426,19 @@ export const PatientListPage: React.FC = () => {
                 : item
             )
           )
+        }}
+      />
+
+      {/* 健管方案医师审核弹窗 */}
+      <AuditHealthSchemeModal
+        visible={globalAuditVisible}
+        schemeRecord={globalSchemeAudit}
+        onClose={() => {
+          setGlobalAuditVisible(false)
+          setGlobalSchemeAudit(null)
+        }}
+        onSuccess={() => {
+          fetchGlobalSchemes()
         }}
       />
 

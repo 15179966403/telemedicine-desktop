@@ -51,7 +51,12 @@ import { UploadMedicalReportModal } from '@/components/UploadMedicalReportModal'
 import { MedicalReportPreviewModal } from '@/components/MedicalReportPreviewModal'
 import { ReportStorageSettingModal } from '@/components/ReportStorageSettingModal'
 import { QuestionnaireDetailModal } from '@/components/QuestionnaireDetailModal'
-import { EditHealthSchemeModal, HealthSchemePreviewModal } from '@/components/HealthScheme'
+import {
+  AuditHealthSchemeModal,
+  EditHealthSchemeModal,
+  HealthSchemePreviewModal,
+  canDoctorOperateScheme,
+} from '@/components/HealthScheme'
 import { ReportAnalysisDrawer } from '@/components/AIAgent/ReportAnalysisDrawer'
 import { SystemSettingsModal } from '@/components/AIAgent/SystemSettingsModal'
 import { resolveCustomerDisplayName } from '@/components/AppointmentModal/AppointmentModal'
@@ -120,8 +125,10 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
   const [schemesLoading, setSchemesLoading] = useState(false)
   const [selectedSchemeForPreview, setSelectedSchemeForPreview] = useState<HealthSchemeRecord | null>(null)
   const [selectedSchemeForEdit, setSelectedSchemeForEdit] = useState<HealthSchemeRecord | null>(null)
+  const [selectedSchemeForAudit, setSelectedSchemeForAudit] = useState<HealthSchemeRecord | null>(null)
   const [schemePreviewVisible, setSchemePreviewVisible] = useState(false)
   const [schemeEditVisible, setSchemeEditVisible] = useState(false)
+  const [schemeAuditVisible, setSchemeAuditVisible] = useState(false)
   const [downloadingSchemeId, setDownloadingSchemeId] = useState<string | number | null>(null)
   const [cleaningSchemeId, setCleaningSchemeId] = useState<string | number | null>(null)
   const [schemeStatusMap, setSchemeStatusMap] = useState<Record<string, SchemeStatusResult>>({})
@@ -299,8 +306,10 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
       setSchemes([])
       setSelectedSchemeForPreview(null)
       setSelectedSchemeForEdit(null)
+      setSelectedSchemeForAudit(null)
       setSchemePreviewVisible(false)
       setSchemeEditVisible(false)
+      setSchemeAuditVisible(false)
       setDownloadingSchemeId(null)
       setCleaningSchemeId(null)
       setSchemeStatusMap({})
@@ -1702,6 +1711,7 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                         render: (_: any, record: HealthSchemeRecord) => {
                           const isDownloading = downloadingSchemeId === record.id
                           const isRegenerating = record.async === 1
+                          const allowDoctorAction = canDoctorOperateScheme(record.auditStatus)
                           const st = schemeStatusMap[String(record.id)]
                           const isReady = st?.exists
 
@@ -1718,17 +1728,31 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                               >
                                 预览
                               </Button>
-                              <Button
-                                type="link"
-                                size="small"
-                                disabled={isRegenerating}
-                                onClick={() => {
-                                  setSelectedSchemeForEdit(record)
-                                  setSchemeEditVisible(true)
-                                }}
-                              >
-                                修改
-                              </Button>
+                              {allowDoctorAction && (
+                                <Button
+                                  type="link"
+                                  size="small"
+                                  onClick={() => {
+                                    setSelectedSchemeForAudit(record)
+                                    setSchemeAuditVisible(true)
+                                  }}
+                                >
+                                  审核
+                                </Button>
+                              )}
+                              {allowDoctorAction && (
+                                <Button
+                                  type="link"
+                                  size="small"
+                                  disabled={isRegenerating}
+                                  onClick={() => {
+                                    setSelectedSchemeForEdit(record)
+                                    setSchemeEditVisible(true)
+                                  }}
+                                >
+                                  修改
+                                </Button>
+                              )}
                               <Tooltip title={isReady ? '重新下载方案并保存至本地电脑' : '下载方案并归档至本地客户专属目录'}>
                                 <Button
                                   type="link"
@@ -1912,6 +1936,19 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
           if (cust) {
             checkSchemesStatus(schemes, cust)
           }
+        }}
+      />
+
+      {/* 健管方案医师审核弹窗 */}
+      <AuditHealthSchemeModal
+        visible={schemeAuditVisible}
+        schemeRecord={selectedSchemeForAudit}
+        onClose={() => {
+          setSchemeAuditVisible(false)
+          setSelectedSchemeForAudit(null)
+        }}
+        onSuccess={() => {
+          handleRefreshSchemes()
         }}
       />
 

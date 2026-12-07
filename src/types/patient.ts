@@ -532,3 +532,18 @@ export interface HealthSchemeDetail {
   async?: number
   [key: string]: any
 }
+
+// 健管方案医师审核参数 (对接后台 POST /admin/customerHealthSchemeRecord/auditStatus)
+export interface AuditHealthSchemeParams {
+  id: string | number
+  type: 1 | 2 // 1: 营养师审核, 2: 医师审核
+  auditStatus: 1 | 2 | 3 | 4 // 1: 营养师通过, 2: 营养师驳回, 3: 医师通过, 4: 医师驳回
+  doctorId?: string | number
+  doctorName?: string
+  doctorFileUrl?: string
+  doctorRejectionReason?: string
+  dietitianId?: string | number
+  dietitianName?: string
+  dietitianFileUrl?: string
+  dietitianRejectionReason?: string
+}
