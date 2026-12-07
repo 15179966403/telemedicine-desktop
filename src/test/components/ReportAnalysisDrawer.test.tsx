@@ -7,6 +7,9 @@ const aiMocks = vi.hoisted(() => ({
   getApiKeyStatus: vi.fn(),
   getAIConfig: vi.fn(),
   listReportAiSummaries: vi.fn(),
+  listMultiReportInterpretations: vi.fn(),
+  saveMultiReportInterpretation: vi.fn(),
+  deleteMultiReportInterpretation: vi.fn(),
   reconcileReportAttachments: vi.fn(),
   recognizeReportAttachment: vi.fn(),
   getReportAiDetail: vi.fn(),
@@ -78,6 +81,23 @@ describe('ReportAnalysisDrawer：识别、局部重试、原件查看与深度�
       model: 'deepseek-flash',
     })
     aiMocks.listReportAiSummaries.mockResolvedValue([])
+    aiMocks.listMultiReportInterpretations.mockResolvedValue([])
+    aiMocks.saveMultiReportInterpretation.mockImplementation(async (input: any) => ({
+      id: 'multi-1',
+      patient_id: input.patient_id,
+      report_ids_json: JSON.stringify(input.report_ids),
+      report_set_key: JSON.stringify([...input.report_ids].sort()),
+      reports_snapshot_json: input.reports_snapshot_json ?? null,
+      title: input.title ?? null,
+      custom_prompt: input.custom_prompt ?? null,
+      interpretation_text: input.interpretation_text ?? null,
+      reasoning_content: input.reasoning_content ?? null,
+      interpretation_model: input.interpretation_model ?? 'deepseek-flash',
+      interpretation_updated_at: input.interpretation_updated_at ?? '2026-12-07T08:00:00Z',
+      created_at: '2026-12-07T08:00:00Z',
+      updated_at: '2026-12-07T08:00:00Z',
+    }))
+    aiMocks.deleteMultiReportInterpretation.mockResolvedValue(undefined)
     aiMocks.saveReportAiRecord.mockImplementation(async (input: any) => ({
       ...input,
       ocr_status: 'completed',
@@ -415,5 +435,151 @@ describe('ReportAnalysisDrawer：识别、局部重试、原件查看与深度�
     // 抽屉里的解读文本域应已同步为最新保存后的内容
     const drawerEditor = screen.getByPlaceholderText(/生成后的体检报告解读将呈现在这里/) as HTMLTextAreaElement
     expect(drawerEditor.value).toBe('【报告整体概览】\n已对照原件确认：空腹血糖 7.2 mmol/L，建议控糖。')
+  })
+
+  it('支持多份报告联合解读：复用已识别报告、一键补齐待识别报告、覆盖保存并在超过阈值时给出软提醒', async () => {
+    const rep2024: MedicalReport = {
+      reportId: 'rep-2024',
+      reportName: '2024年度体检报告',
+      medicalOrg: '美年大健康',
+      reportTime: '2024-11-10',
+      fileUrls: ['https://example.com/2024_1.jpg'],
+    }
+    const rep2025: MedicalReport = {
+      reportId: 'rep-2025',
+      reportName: '2025年度体检报告',
+      medicalOrg: '瑞慈体检',
+      reportTime: '2025-11-20',
+      fileUrls: ['https://example.com/2025_1.jpg'],
+    }
+    const rep2026a: MedicalReport = {
+      reportId: 'rep-2026a',
+      reportName: '2026综合体检报告',
+      medicalOrg: '瑞慈体检',
+      reportTime: '2026-11-25',
+      fileUrls: ['https://example.com/2026a.jpg'],
+    }
+    const rep2026b: MedicalReport = {
+      reportId: 'rep-2026b',
+      reportName: '2026专项超声报告',
+      medicalOrg: '瑞慈体检',
+      reportTime: '2026-11-28',
+      fileUrls: ['https://example.com/2026b.jpg'],
+    }
+
+    aiMocks.reconcileReportAttachments.mockImplementation(async (repId: string) => {
+      if (repId === 'rep-2024') {
+        return {
+          record: {
+            report_id: 'rep-2024',
+            patient_id: 'cust-1',
+            ocr_combined_text: '总胆固醇 5.3 mmol/L',
+            ocr_status: 'completed',
+            created_at: '2026-12-01T00:00:00Z',
+            updated_at: '2026-12-01T00:00:00Z',
+          },
+          attachments: [
+            {
+              ...makeAttachment(0, 'completed', '总胆固醇 5.3 mmol/L'),
+              report_id: 'rep-2024',
+              file_url: 'https://example.com/2024_1.jpg',
+            },
+          ],
+        }
+      }
+      return {
+        record: null,
+        attachments: [
+          {
+            ...makeAttachment(0, 'pending'),
+            report_id: repId,
+            file_url: `https://example.com/${repId}.jpg`,
+          },
+        ],
+      }
+    })
+
+    aiMocks.recognizeReportAttachment.mockResolvedValue({
+      ...makeAttachment(0, 'completed', '总胆固醇 6.4 mmol/L ↑'),
+      report_id: 'rep-2025',
+    })
+    aiMocks.getReportAiDetail.mockResolvedValue({
+      record: {
+        report_id: 'rep-2025',
+        patient_id: 'cust-1',
+        ocr_combined_text: '总胆固醇 6.4 mmol/L ↑',
+        ocr_status: 'completed',
+        created_at: '2026-12-01T00:00:00Z',
+        updated_at: '2026-12-01T00:00:00Z',
+      },
+      attachments: [
+        {
+          ...makeAttachment(0, 'completed', '总胆固醇 6.4 mmol/L ↑'),
+          report_id: 'rep-2025',
+        },
+      ],
+    })
+
+    aiMocks.startStreamChat.mockImplementation(
+      async (_params: any, onChunk: (payload: StreamChunkPayload) => void) => {
+        onChunk({
+          request_id: _params.requestId,
+          delta_content: '【多份报告整体概览】\n总胆固醇由 2024 年 5.3 升至 2025 年 6.4，呈上升趋势。',
+          done: false,
+        })
+        onChunk({ request_id: _params.requestId, done: true })
+        return () => {}
+      }
+    )
+
+    render(
+      <ReportAnalysisDrawer
+        visible={true}
+        onClose={vi.fn()}
+        customer={{ id: 'cust-1', customerName: '张伟', mobile: '13900000000' }}
+        reports={[rep2024, rep2025, rep2026a, rep2026b]}
+        initialReportIds={['rep-2025', 'rep-2024']}
+        initialMode="multi"
+      />
+    )
+
+    // 应自动进入多份联合模式，并显示有 1 个待处理附件（仅 rep-2025，跳过已完成的 rep-2024）
+    await waitFor(() => {
+      expect(screen.getByText(/一键识别待处理附件 \(1\)/)).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByText(/一键识别待处理附件 \(1\)/))
+
+    await waitFor(() => {
+      expect(aiMocks.recognizeReportAttachment).toHaveBeenCalledTimes(1)
+      expect(aiMocks.recognizeReportAttachment).toHaveBeenCalledWith(
+        expect.objectContaining({ reportId: 'rep-2025', attachmentIndex: 0 })
+      )
+    })
+
+    // 补齐后即可生成联合解读
+    await waitFor(() => {
+      const genBtn = screen.getByText('生成联合解读报告').closest('button')
+      expect(genBtn).not.toBeDisabled()
+    })
+    fireEvent.click(screen.getByText('生成联合解读报告'))
+
+    await waitFor(() => {
+      expect(aiMocks.startStreamChat).toHaveBeenCalledTimes(1)
+      expect(aiMocks.saveMultiReportInterpretation).toHaveBeenCalledWith(
+        expect.objectContaining({
+          patient_id: 'cust-1',
+          report_ids: ['rep-2024', 'rep-2025'],
+          interpretation_text:
+            '【多份报告整体概览】\n总胆固醇由 2024 年 5.3 升至 2025 年 6.4，呈上升趋势。',
+        })
+      )
+    })
+
+    // 全选 4 份报告时不做硬限制，并给出解读可能偏慢的软提醒
+    fireEvent.click(screen.getByText('全选'))
+    await waitFor(() => {
+      expect(screen.getByText('勾选报告数量或内容较多，解读耗时可能偏长')).toBeInTheDocument()
+    })
   })
 })

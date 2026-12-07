@@ -7,7 +7,8 @@ use futures_util::StreamExt;
 use crate::database::dao::AiDao;
 use crate::models::{
     AiIdempotencyRecord, AiMessage, AiSession, AiToolAuditRecord, ReportAiDetail, ReportAiRecord,
-    ReportOcrAttachment, SaveReportAiRecordInput, SaveReportOcrAttachmentInput,
+    ReportMultiInterpretation, ReportOcrAttachment, SaveReportAiRecordInput,
+    SaveReportMultiInterpretationInput, SaveReportOcrAttachmentInput,
 };
 use crate::utils::secret_store::{
     current_key_protection, is_dpapi_protected, protect_secret, unprotect_secret, KeyProtection,
@@ -799,6 +800,31 @@ pub async fn ai_save_report_ocr_attachment(
 ) -> Result<ReportOcrAttachment, String> {
     let dao = AiDao::try_new()?;
     dao.upsert_report_ocr_attachment(&input)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn ai_list_multi_report_interpretations(
+    patient_id: String,
+) -> Result<Vec<ReportMultiInterpretation>, String> {
+    let dao = AiDao::try_new()?;
+    dao.list_multi_report_interpretations(&patient_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn ai_save_multi_report_interpretation(
+    input: SaveReportMultiInterpretationInput,
+) -> Result<ReportMultiInterpretation, String> {
+    let dao = AiDao::try_new()?;
+    dao.upsert_multi_report_interpretation(&input)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn ai_delete_multi_report_interpretation(id: String) -> Result<(), String> {
+    let dao = AiDao::try_new()?;
+    dao.delete_multi_report_interpretation(&id)
         .map_err(|e| e.to_string())
 }
 

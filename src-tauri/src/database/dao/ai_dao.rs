@@ -2,7 +2,8 @@
 use crate::database::connection::{try_get_database, DbConnection};
 use crate::models::{
     AiIdempotencyRecord, AiMessage, AiSession, AiToolAuditRecord, ReportAiDetail, ReportAiRecord,
-    ReportOcrAttachment, SaveReportAiRecordInput, SaveReportOcrAttachmentInput,
+    ReportMultiInterpretation, ReportOcrAttachment, SaveReportAiRecordInput,
+    SaveReportMultiInterpretationInput, SaveReportOcrAttachmentInput,
 };
 use rusqlite::{params, OptionalExtension, Result};
 use uuid::Uuid;
@@ -763,6 +764,192 @@ impl AiDao {
         tx.commit()?;
         Ok(merged)
     }
+
+    // -------------------------------------------------------------
+    // 同一客户多份体检报告联合解读存储
+    // -------------------------------------------------------------
+
+    pub fn build_report_set_key(report_ids: &[String]) -> Result<(Vec<String>, String), Box<dyn std::error::Error>> {
+        let mut ordered_unique: Vec<String> = Vec::new();
+        for raw in report_ids {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !ordered_unique.iter().any(|existing| existing == trimmed) {
+                ordered_unique.push(trimmed.to_string());
+            }
+        }
+        if ordered_unique.len() < 2 {
+            return Err("联合解读至少需要指定 2 份有效体检报告".into());
+        }
+        let mut sorted = ordered_unique.clone();
+        sorted.sort();
+        let set_key = serde_json::to_string(&sorted)?;
+        Ok((ordered_unique, set_key))
+    }
+
+    fn map_multi_interpretation(row: &rusqlite::Row) -> rusqlite::Result<ReportMultiInterpretation> {
+        Ok(ReportMultiInterpretation {
+            id: row.get(0)?,
+            patient_id: row.get(1)?,
+            report_ids_json: row.get(2)?,
+            report_set_key: row.get(3)?,
+            reports_snapshot_json: row.get(4)?,
+            title: row.get(5)?,
+            custom_prompt: row.get(6)?,
+            interpretation_text: row.get(7)?,
+            reasoning_content: row.get(8)?,
+            interpretation_model: row.get(9)?,
+            interpretation_updated_at: row.get(10)?,
+            created_at: row.get(11)?,
+            updated_at: row.get(12)?,
+        })
+    }
+
+    fn query_multi_interpretation_by_set_with_conn(
+        conn: &rusqlite::Connection,
+        patient_id: &str,
+        report_set_key: &str,
+    ) -> Result<Option<ReportMultiInterpretation>, Box<dyn std::error::Error>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, patient_id, report_ids_json, report_set_key, reports_snapshot_json,
+                    title, custom_prompt, interpretation_text, reasoning_content,
+                    interpretation_model, interpretation_updated_at, created_at, updated_at
+             FROM report_multi_interpretations
+             WHERE patient_id = ?1 AND report_set_key = ?2",
+        )?;
+        let res = stmt
+            .query_row(params![patient_id, report_set_key], Self::map_multi_interpretation)
+            .optional()?;
+        Ok(res)
+    }
+
+    pub fn list_multi_report_interpretations(
+        &self,
+        patient_id: &str,
+    ) -> Result<Vec<ReportMultiInterpretation>, Box<dyn std::error::Error>> {
+        let conn = self.connection.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, patient_id, report_ids_json, report_set_key, reports_snapshot_json,
+                    title, custom_prompt, interpretation_text, reasoning_content,
+                    interpretation_model, interpretation_updated_at, created_at, updated_at
+             FROM report_multi_interpretations
+             WHERE patient_id = ?1
+             ORDER BY updated_at DESC",
+        )?;
+        let iter = stmt.query_map(params![patient_id], Self::map_multi_interpretation)?;
+        let mut items = Vec::new();
+        for row in iter {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    /// 按 (patient_id, report_set_key) 覆盖保存同一报告组合的联合解读记录
+    pub fn upsert_multi_report_interpretation(
+        &self,
+        input: &SaveReportMultiInterpretationInput,
+    ) -> Result<ReportMultiInterpretation, Box<dyn std::error::Error>> {
+        let (ordered_ids, report_set_key) = Self::build_report_set_key(&input.report_ids)?;
+        let report_ids_json = serde_json::to_string(&ordered_ids)?;
+
+        let mut conn = self.connection.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = Self::now_iso();
+        let existing =
+            Self::query_multi_interpretation_by_set_with_conn(&tx, &input.patient_id, &report_set_key)?;
+
+        let merged = match existing {
+            Some(prev) => ReportMultiInterpretation {
+                id: prev.id,
+                patient_id: input.patient_id.clone(),
+                report_ids_json,
+                report_set_key,
+                reports_snapshot_json: input
+                    .reports_snapshot_json
+                    .clone()
+                    .or(prev.reports_snapshot_json),
+                title: input.title.clone().or(prev.title),
+                custom_prompt: input.custom_prompt.clone().or(prev.custom_prompt),
+                interpretation_text: input
+                    .interpretation_text
+                    .clone()
+                    .or(prev.interpretation_text),
+                reasoning_content: input.reasoning_content.clone().or(prev.reasoning_content),
+                interpretation_model: input
+                    .interpretation_model
+                    .clone()
+                    .or(prev.interpretation_model),
+                interpretation_updated_at: input
+                    .interpretation_updated_at
+                    .clone()
+                    .or(prev.interpretation_updated_at),
+                created_at: prev.created_at,
+                updated_at: now.clone(),
+            },
+            None => ReportMultiInterpretation {
+                id: Uuid::new_v4().to_string(),
+                patient_id: input.patient_id.clone(),
+                report_ids_json,
+                report_set_key,
+                reports_snapshot_json: input.reports_snapshot_json.clone(),
+                title: input.title.clone(),
+                custom_prompt: input.custom_prompt.clone(),
+                interpretation_text: input.interpretation_text.clone(),
+                reasoning_content: input.reasoning_content.clone(),
+                interpretation_model: input.interpretation_model.clone(),
+                interpretation_updated_at: input.interpretation_updated_at.clone(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+        };
+
+        tx.execute(
+            "INSERT INTO report_multi_interpretations (
+                id, patient_id, report_ids_json, report_set_key, reports_snapshot_json,
+                title, custom_prompt, interpretation_text, reasoning_content,
+                interpretation_model, interpretation_updated_at, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(patient_id, report_set_key) DO UPDATE SET
+                report_ids_json = excluded.report_ids_json,
+                reports_snapshot_json = excluded.reports_snapshot_json,
+                title = excluded.title,
+                custom_prompt = excluded.custom_prompt,
+                interpretation_text = excluded.interpretation_text,
+                reasoning_content = excluded.reasoning_content,
+                interpretation_model = excluded.interpretation_model,
+                interpretation_updated_at = excluded.interpretation_updated_at,
+                updated_at = excluded.updated_at",
+            params![
+                merged.id,
+                merged.patient_id,
+                merged.report_ids_json,
+                merged.report_set_key,
+                merged.reports_snapshot_json,
+                merged.title,
+                merged.custom_prompt,
+                merged.interpretation_text,
+                merged.reasoning_content,
+                merged.interpretation_model,
+                merged.interpretation_updated_at,
+                merged.created_at,
+                merged.updated_at,
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok(merged)
+    }
+
+    pub fn delete_multi_report_interpretation(
+        &self,
+        id: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let conn = self.connection.lock().unwrap();
+        conn.execute(
+            "DELETE FROM report_multi_interpretations WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1016,5 +1203,91 @@ mod tests {
         assert!(rebuilt.contains("空腹血糖 5.8 mmol/L（已人工核对）"));
         assert!(rebuilt.contains("甘油三酯 2.4 mmol/L"));
         assert_eq!(edited_rec.interpretation_text.as_deref(), Some("医生修改后的解读"));
+    }
+
+    #[test]
+    fn multi_report_interpretations_overwrite_same_set_regardless_of_order_and_keep_distinct_sets() {
+        let db = create_dao();
+
+        // 少于 2 份报告应拒绝保存
+        assert!(db
+            .dao
+            .upsert_multi_report_interpretation(&SaveReportMultiInterpretationInput {
+                patient_id: "pat-1".to_string(),
+                report_ids: vec!["rep-1".to_string()],
+                reports_snapshot_json: None,
+                title: None,
+                custom_prompt: None,
+                interpretation_text: Some("无效".to_string()),
+                reasoning_content: None,
+                interpretation_model: None,
+                interpretation_updated_at: None,
+            })
+            .is_err());
+
+        // 首次保存组合 [rep-2, rep-1]
+        let first = db
+            .dao
+            .upsert_multi_report_interpretation(&SaveReportMultiInterpretationInput {
+                patient_id: "pat-1".to_string(),
+                report_ids: vec!["rep-2".to_string(), "rep-1".to_string()],
+                reports_snapshot_json: Some("[{\"reportId\":\"rep-2\"},{\"reportId\":\"rep-1\"}]".to_string()),
+                title: Some("2025 + 2026 联合解读".to_string()),
+                custom_prompt: Some("重点对比血脂".to_string()),
+                interpretation_text: Some("第一版联合解读".to_string()),
+                reasoning_content: Some("推理 1".to_string()),
+                interpretation_model: Some("deepseek-flash".to_string()),
+                interpretation_updated_at: Some("2026-12-07T01:00:00Z".to_string()),
+            })
+            .unwrap();
+        assert_eq!(first.report_set_key, "[\"rep-1\",\"rep-2\"]");
+
+        // 交换顺序 [rep-1, rep-2] 再次保存，应命中同一组合并覆盖原记录
+        let overwritten = db
+            .dao
+            .upsert_multi_report_interpretation(&SaveReportMultiInterpretationInput {
+                patient_id: "pat-1".to_string(),
+                report_ids: vec!["rep-1".to_string(), "rep-2".to_string()],
+                reports_snapshot_json: None,
+                title: None,
+                custom_prompt: None,
+                interpretation_text: Some("医生修改后的联合解读".to_string()),
+                reasoning_content: None,
+                interpretation_model: None,
+                interpretation_updated_at: Some("2026-12-07T02:00:00Z".to_string()),
+            })
+            .unwrap();
+        assert_eq!(overwritten.id, first.id);
+        assert_eq!(
+            overwritten.interpretation_text.as_deref(),
+            Some("医生修改后的联合解读")
+        );
+        assert_eq!(overwritten.custom_prompt.as_deref(), Some("重点对比血脂"));
+
+        // 保存另一组合 [rep-1, rep-3]，应作为独立记录并存
+        let second = db
+            .dao
+            .upsert_multi_report_interpretation(&SaveReportMultiInterpretationInput {
+                patient_id: "pat-1".to_string(),
+                report_ids: vec!["rep-1".to_string(), "rep-3".to_string()],
+                reports_snapshot_json: None,
+                title: Some("2025 + 专项联合解读".to_string()),
+                custom_prompt: None,
+                interpretation_text: Some("另一组合解读".to_string()),
+                reasoning_content: None,
+                interpretation_model: Some("deepseek-flash".to_string()),
+                interpretation_updated_at: Some("2026-12-07T03:00:00Z".to_string()),
+            })
+            .unwrap();
+        assert_ne!(second.id, first.id);
+
+        let listed = db.dao.list_multi_report_interpretations("pat-1").unwrap();
+        assert_eq!(listed.len(), 2);
+
+        // 删除其中一条记录
+        db.dao.delete_multi_report_interpretation(&first.id).unwrap();
+        let after_delete = db.dao.list_multi_report_interpretations("pat-1").unwrap();
+        assert_eq!(after_delete.len(), 1);
+        assert_eq!(after_delete[0].id, second.id);
     }
 }

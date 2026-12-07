@@ -121,3 +121,33 @@ pub struct SaveReportAiRecordInput {
     pub interpretation_model: Option<String>,
     pub interpretation_updated_at: Option<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportMultiInterpretation {
+    pub id: String,
+    pub patient_id: String,
+    pub report_ids_json: String,
+    pub report_set_key: String,
+    pub reports_snapshot_json: Option<String>,
+    pub title: Option<String>,
+    pub custom_prompt: Option<String>,
+    pub interpretation_text: Option<String>,
+    pub reasoning_content: Option<String>,
+    pub interpretation_model: Option<String>,
+    pub interpretation_updated_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveReportMultiInterpretationInput {
+    pub patient_id: String,
+    pub report_ids: Vec<String>,
+    pub reports_snapshot_json: Option<String>,
+    pub title: Option<String>,
+    pub custom_prompt: Option<String>,
+    pub interpretation_text: Option<String>,
+    pub reasoning_content: Option<String>,
+    pub interpretation_model: Option<String>,
+    pub interpretation_updated_at: Option<String>,
+}

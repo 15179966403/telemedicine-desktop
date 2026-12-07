@@ -75,6 +75,15 @@ impl MigrationManager {
             disable_foreign_keys: false,
         });
 
+        // 同一客户多份体检报告联合 AI 解读存储
+        migrations.insert(7, Migration {
+            version: 7,
+            description: "Multi-report joint AI interpretation storage".to_string(),
+            up_sql: include_str!("../../migrations/007_multi_report_interpretation.sql").to_string(),
+            down_sql: "DROP TABLE IF EXISTS report_multi_interpretations;".to_string(),
+            disable_foreign_keys: false,
+        });
+
         Self { migrations }
     }
 
@@ -352,5 +361,31 @@ mod tests {
 
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'report_ai_records'"), 1);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'report_ocr_attachments'"), 1);
+    }
+
+    #[test]
+    fn migration_7_creates_multi_report_interpretation_table() {
+        let (_dir, conn) = open_db();
+        let manager = MigrationManager::new();
+        manager.run_migrations_up_to(&conn, 6).unwrap();
+
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'report_multi_interpretations'"
+            ),
+            0
+        );
+
+        manager.run_migrations(&conn).unwrap();
+
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'report_multi_interpretations'"
+            ),
+            1
+        );
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 7"), 1);
     }
 }

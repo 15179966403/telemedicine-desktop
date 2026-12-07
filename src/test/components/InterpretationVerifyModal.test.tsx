@@ -130,4 +130,47 @@ describe('InterpretationVerifyModal（左原件自由翻阅 + 右微信纯文本
     })
     expect(screen.queryByText('有未保存修改')).not.toBeInTheDocument()
   })
+
+  it('多份联合解读审改模式下支持左侧切换不同报告原件且保留右侧审改草稿', async () => {
+    const rep1: MedicalReport = {
+      reportId: 'rep-2024',
+      reportName: '2024年度体检报告',
+      reportTime: '2024-11-10',
+      fileUrls: ['https://example.com/2024.jpg'],
+    }
+    const rep2: MedicalReport = {
+      reportId: 'rep-2025',
+      reportName: '2025年度体检报告',
+      reportTime: '2025-11-20',
+      fileUrls: ['https://example.com/2025.jpg'],
+    }
+
+    render(
+      <InterpretationVerifyModal
+        visible={true}
+        report={rep1}
+        reports={[rep1, rep2]}
+        titleSubtitle="2024-11-10 + 2025-11-20（2份联合）"
+        interpretationText="【多份报告整体概览】\n历年指标对比初始文本。"
+        onSave={vi.fn().mockResolvedValue(true)}
+        onClose={vi.fn()}
+      />
+    )
+
+    expect(screen.getByText('多份报告联合解读对照审改')).toBeInTheDocument()
+    expect(screen.getByTestId('interpret-left-viewer')).toHaveTextContent('2024年度体检报告')
+
+    const textarea = screen.getByPlaceholderText(/AI 生成的体检报告解读将在此展示/) as HTMLTextAreaElement
+    fireEvent.change(textarea, {
+      target: { value: '【多份报告整体概览】\n医生已核对两份原件，血脂持续偏高。' },
+    })
+
+    // 左侧点击切换到第 2 份报告原件
+    fireEvent.click(screen.getByText('2. 2025-11-20'))
+    expect(screen.getByTestId('interpret-left-viewer')).toHaveTextContent('2025年度体检报告')
+
+    // 右侧审改草稿应完整保留
+    expect(textarea.value).toBe('【多份报告整体概览】\n医生已核对两份原件，血脂持续偏高。')
+    expect(screen.getByText('有未保存修改')).toBeInTheDocument()
+  })
 })

@@ -97,6 +97,13 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
   const [selectedReportForPreview, setSelectedReportForPreview] = useState<MedicalReport | null>(null)
   const [reportAiDrawerVisible, setReportAiDrawerVisible] = useState(false)
   const [selectedReportIdForAi, setSelectedReportIdForAi] = useState<string | number | null>(null)
+  const [selectedReportIdsForMultiAi, setSelectedReportIdsForMultiAi] = useState<
+    Array<string | number>
+  >([])
+  const [reportAiDrawerInitialMode, setReportAiDrawerInitialMode] = useState<'single' | 'multi'>(
+    'single'
+  )
+  const [selectedReportRowKeys, setSelectedReportRowKeys] = useState<React.Key[]>([])
   const [reportAiSummaryMap, setReportAiSummaryMap] = useState<Record<string, ReportAiRecord>>({})
   const [aiSettingsVisible, setAiSettingsVisible] = useState(false)
 
@@ -280,6 +287,9 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
       setSelectedReportForPreview(null)
       setReportAiDrawerVisible(false)
       setSelectedReportIdForAi(null)
+      setSelectedReportIdsForMultiAi([])
+      setReportAiDrawerInitialMode('single')
+      setSelectedReportRowKeys([])
       setReportAiSummaryMap({})
       setReportStatusMap({})
       setQuestionnaires([])
@@ -567,6 +577,8 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
       .then(res => {
         const list = res || []
         setReports(list)
+        setSelectedReportRowKeys([])
+        setSelectedReportIdsForMultiAi([])
         loadReportAiSummaries(systemArchiveId)
         message.success('体检报告列表已刷新')
         if (list.length > 0) {
@@ -1009,11 +1021,36 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                         disabled={reports.length === 0}
                         onClick={() => {
                           setSelectedReportIdForAi(null)
+                          setSelectedReportIdsForMultiAi([])
+                          setReportAiDrawerInitialMode('single')
                           setReportAiDrawerVisible(true)
                         }}
                       >
                         AI 报告解读
                       </Button>
+                      <Tooltip
+                        title={
+                          selectedReportIdsForMultiAi.length >= 2
+                            ? `对已勾选的 ${selectedReportIdsForMultiAi.length} 份报告进行联合 AI 解读`
+                            : '在下方勾选 2 份及以上报告，或点击进入多份联合解读模式勾选'
+                        }
+                      >
+                        <Button
+                          size="small"
+                          type={selectedReportIdsForMultiAi.length >= 2 ? 'primary' : 'default'}
+                          icon={<ScanOutlined />}
+                          disabled={reports.length < 2}
+                          onClick={() => {
+                            setSelectedReportIdForAi(null)
+                            setReportAiDrawerInitialMode('multi')
+                            setReportAiDrawerVisible(true)
+                          }}
+                        >
+                          {selectedReportIdsForMultiAi.length >= 2
+                            ? `多份联合解读 (${selectedReportIdsForMultiAi.length})`
+                            : '多份联合解读'}
+                        </Button>
+                      </Tooltip>
                       <Button
                         size="small"
                         icon={<FolderOpenOutlined />}
@@ -1231,6 +1268,8 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                                   disabled={fileCount === 0}
                                   onClick={() => {
                                     setSelectedReportIdForAi(repId ?? null)
+                                    setSelectedReportIdsForMultiAi([])
+                                    setReportAiDrawerInitialMode('single')
                                     setReportAiDrawerVisible(true)
                                   }}
                                 >
@@ -1301,6 +1340,20 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                     ]}
                     dataSource={reports}
                     rowKey={record => String(record.id ?? record.reportId ?? Math.random())}
+                    rowSelection={{
+                      selectedRowKeys: selectedReportRowKeys,
+                      onChange: (keys, selectedRows) => {
+                        setSelectedReportRowKeys(keys)
+                        setSelectedReportIdsForMultiAi(
+                          selectedRows
+                            .map(r => r.reportId ?? r.id)
+                            .filter((id): id is string | number => id !== undefined && id !== null && id !== '')
+                        )
+                      },
+                      getCheckboxProps: record => ({
+                        disabled: resolveReportAttachmentUrls(record.fileUrls).length === 0,
+                      }),
+                    }}
                     loading={reportsLoading}
                     size="small"
                     pagination={
@@ -1812,6 +1865,8 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
         customer={profileData || activeCustomer}
         reports={reports}
         initialReportId={selectedReportIdForAi}
+        initialReportIds={selectedReportIdsForMultiAi}
+        initialMode={reportAiDrawerInitialMode}
         onOpenSettings={() => setAiSettingsVisible(true)}
       />
 

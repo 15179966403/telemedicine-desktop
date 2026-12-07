@@ -13,8 +13,10 @@ import type {
   ReportOcrAttachment,
   SaveReportAiRecordInput,
   SaveReportOcrAttachmentInput,
+  ReportMultiInterpretation,
+  SaveReportMultiInterpretationInput,
 } from '@/types'
-import { buildCombinedOcrText } from './reportInterpretation'
+import { buildCombinedOcrText, buildReportSetKey } from './reportInterpretation'
 import { API_BASE_URL, STORAGE_KEYS as APP_STORAGE_KEYS } from '@/utils/constants'
 import { useAuthStore } from '@/stores/authStore'
 
@@ -27,6 +29,7 @@ const STORAGE_KEYS = {
   AUDITS: 'ai_audits_cache',
   REPORT_RECORDS: 'ai_report_records_cache',
   REPORT_ATTACHMENTS: 'ai_report_attachments_cache',
+  REPORT_MULTI_INTERPRETATIONS: 'ai_report_multi_interpretations_cache',
 }
 
 export const DEFAULT_BASE_URL = 'https://api.deepseek.com/v1'
@@ -1058,6 +1061,117 @@ export class AIService {
     records[input.report_id] = merged
     localStorage.setItem(STORAGE_KEYS.REPORT_RECORDS, JSON.stringify(records))
     return merged
+  }
+
+  // -------------------------------------------------------------
+  // 同一客户多份体检报告联合解读本地存储
+  // -------------------------------------------------------------
+
+  async listMultiReportInterpretations(patientId: string): Promise<ReportMultiInterpretation[]> {
+    if (isTauriEnvironment()) {
+      try {
+        return await safeInvoke<ReportMultiInterpretation[]>(
+          'ai_list_multi_report_interpretations',
+          { patientId, patient_id: patientId },
+          5000
+        )
+      } catch (err) {
+        console.warn('Failed to list multi-report interpretations via IPC:', err)
+        return []
+      }
+    }
+
+    const all = readJson<ReportMultiInterpretation[]>(
+      STORAGE_KEYS.REPORT_MULTI_INTERPRETATIONS,
+      []
+    )
+    return all
+      .filter((item) => item.patient_id === patientId)
+      .sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''))
+  }
+
+  async saveMultiReportInterpretation(
+    input: SaveReportMultiInterpretationInput
+  ): Promise<ReportMultiInterpretation> {
+    if (isTauriEnvironment()) {
+      return await safeInvoke<ReportMultiInterpretation>(
+        'ai_save_multi_report_interpretation',
+        { input },
+        5000
+      )
+    }
+
+    const orderedIds = Array.from(
+      new Set(input.report_ids.map((id) => String(id).trim()).filter(Boolean))
+    )
+    if (orderedIds.length < 2) {
+      throw new Error('联合解读至少需要指定 2 份有效体检报告')
+    }
+
+    const reportSetKey = buildReportSetKey(orderedIds)
+    const all = readJson<ReportMultiInterpretation[]>(
+      STORAGE_KEYS.REPORT_MULTI_INTERPRETATIONS,
+      []
+    )
+    const now = new Date().toISOString()
+    const existingIdx = all.findIndex(
+      (item) => item.patient_id === input.patient_id && item.report_set_key === reportSetKey
+    )
+    const prev = existingIdx >= 0 ? all[existingIdx] : undefined
+
+    const merged: ReportMultiInterpretation = {
+      id: prev?.id || `multi_${input.patient_id}_${Date.now()}`,
+      patient_id: input.patient_id,
+      report_ids_json: JSON.stringify(orderedIds),
+      report_set_key: reportSetKey,
+      reports_snapshot_json:
+        input.reports_snapshot_json !== undefined
+          ? input.reports_snapshot_json
+          : prev?.reports_snapshot_json ?? null,
+      title: input.title !== undefined ? input.title : prev?.title ?? null,
+      custom_prompt:
+        input.custom_prompt !== undefined ? input.custom_prompt : prev?.custom_prompt ?? null,
+      interpretation_text:
+        input.interpretation_text !== undefined
+          ? input.interpretation_text
+          : prev?.interpretation_text ?? null,
+      reasoning_content:
+        input.reasoning_content !== undefined
+          ? input.reasoning_content
+          : prev?.reasoning_content ?? null,
+      interpretation_model:
+        input.interpretation_model !== undefined
+          ? input.interpretation_model
+          : prev?.interpretation_model ?? null,
+      interpretation_updated_at:
+        input.interpretation_updated_at !== undefined
+          ? input.interpretation_updated_at
+          : prev?.interpretation_updated_at ?? null,
+      created_at: prev?.created_at ?? now,
+      updated_at: now,
+    }
+
+    if (existingIdx >= 0) {
+      all[existingIdx] = merged
+    } else {
+      all.unshift(merged)
+    }
+    localStorage.setItem(STORAGE_KEYS.REPORT_MULTI_INTERPRETATIONS, JSON.stringify(all))
+    return merged
+  }
+
+  async deleteMultiReportInterpretation(id: string): Promise<void> {
+    if (isTauriEnvironment()) {
+      await safeInvoke('ai_delete_multi_report_interpretation', { id }, 5000)
+      return
+    }
+
+    const all = readJson<ReportMultiInterpretation[]>(
+      STORAGE_KEYS.REPORT_MULTI_INTERPRETATIONS,
+      []
+    )
+    const next = all.filter((item) => item.id !== id)
+    localStorage.setItem(STORAGE_KEYS.REPORT_MULTI_INTERPRETATIONS, JSON.stringify(next))
   }
 }
 

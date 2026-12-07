@@ -159,6 +159,9 @@ pub fn run() {
             ai_save_report_ai_record,
             ai_save_report_ocr_attachment,
             ai_ocr_report_attachment,
+            ai_list_multi_report_interpretations,
+            ai_save_multi_report_interpretation,
+            ai_delete_multi_report_interpretation,
         ])
         .setup(|app| {
             // 初始化数据库并确保在窗口与命令监听前就绪

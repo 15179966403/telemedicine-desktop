@@ -103,7 +103,7 @@ export const AgentChatInterface: React.FC<AgentChatInterfaceProps> = ({
             key: 'report-analysis',
             icon: <ScanOutlined style={{ color: '#1677ff' }} />,
             label: '体检报告 AI 识别与解读',
-            description: '调用 DeepSeek OCR 识别报告原件并生成发微信群的客户版解读',
+            description: '支持单份与多份报告联合 DeepSeek OCR 识别，生成发微信群的客户版解读',
           },
         ]
       : []),

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react'
+import React, { useState, useEffect, useCallback, useMemo } from 'react'
 import {
   Modal,
   Button,
@@ -7,6 +7,7 @@ import {
   Typography,
   Input,
   Collapse,
+  Select,
   message,
 } from 'antd'
 import {
@@ -27,6 +28,10 @@ const { TextArea } = Input
 export interface InterpretationVerifyModalProps {
   visible: boolean
   report: MedicalReport | null
+  /** 多份联合解读时传入参与解读的全部报告列表，允许左侧自由切换报告原件对照 */
+  reports?: MedicalReport[]
+  /** 可选自定义标题副标题（多份联合解读时可展示组合名称） */
+  titleSubtitle?: string
   interpretationText: string
   reasoningContent?: string
   ocrText?: string
@@ -42,6 +47,8 @@ export interface InterpretationVerifyModalProps {
 export const InterpretationVerifyModal: React.FC<InterpretationVerifyModalProps> = ({
   visible,
   report,
+  reports,
+  titleSubtitle,
   interpretationText,
   reasoningContent = '',
   ocrText = '',
@@ -57,15 +64,33 @@ export const InterpretationVerifyModal: React.FC<InterpretationVerifyModalProps>
   const [baselineText, setBaselineText] = useState('')
   const [initialPendingSave, setInitialPendingSave] = useState(false)
   const [copying, setCopying] = useState(false)
+  const [activeReportIndex, setActiveReportIndex] = useState(0)
 
-  const reportKey = String(report?.reportId ?? report?.id ?? '')
+  const reportList = useMemo<MedicalReport[]>(() => {
+    if (reports && reports.length > 0) return reports
+    return report ? [report] : []
+  }, [reports, report])
 
-  // 每次打开弹窗或切换报告时同步最新解读草稿
+  const isMultiMode = reportList.length > 1
+  const activeReport = reportList[Math.min(activeReportIndex, Math.max(0, reportList.length - 1))] || report
+
+  const reportKey = useMemo(() => {
+    if (isMultiMode) {
+      return reportList
+        .map((r) => String(r.reportId ?? r.id ?? ''))
+        .filter(Boolean)
+        .join('|')
+    }
+    return String(report?.reportId ?? report?.id ?? '')
+  }, [isMultiMode, reportList, report])
+
+  // 每次打开弹窗或切换目标报告/组合时同步最新解读草稿，并复位左侧选中的第一份报告
   useEffect(() => {
     if (!visible) return
     setDraftText(interpretationText || '')
     setBaselineText(interpretationText || '')
     setInitialPendingSave(hasUnsavedChanges)
+    setActiveReportIndex(0)
   }, [visible, reportKey]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const isDirty = initialPendingSave || draftText !== baselineText
@@ -194,13 +219,15 @@ export const InterpretationVerifyModal: React.FC<InterpretationVerifyModalProps>
         <Space size={10} wrap>
           <SplitCellsOutlined style={{ color: '#52c41a', fontSize: 18 }} />
           <span style={{ fontWeight: 600, fontSize: 16 }}>
-            AI 解读对照原件审改
+            {isMultiMode ? '多份报告联合解读对照审改' : 'AI 解读对照原件审改'}
           </span>
           <span style={{ color: '#64748b', fontSize: 13 }}>
-            - {report?.reportName || report?.alias || '体检报告'}
+            - {titleSubtitle || (isMultiMode ? `共 ${reportList.length} 份报告` : report?.reportName || report?.alias || '体检报告')}
           </span>
           <Tag color="green" style={{ margin: 0 }}>
-            左：报告原件自由翻阅 · 右：微信纯文本所见即所得
+            {isMultiMode
+              ? '左：多份报告原件自由切换 · 右：联合解读纯文本所见即所得'
+              : '左：报告原件自由翻阅 · 右：微信纯文本所见即所得'}
           </Tag>
         </Space>
       }
@@ -312,16 +339,78 @@ export const InterpretationVerifyModal: React.FC<InterpretationVerifyModalProps>
             }}
           >
             <Text strong style={{ fontSize: 13 }}>
-              报告原件自由对照（独立翻页不影响右侧解读）
+              {isMultiMode
+                ? '多份报告原件对照（切换报告不影响右侧解读）'
+                : '报告原件自由对照（独立翻页不影响右侧解读）'}
             </Text>
             <Tag color="cyan" style={{ margin: 0, fontSize: 11 }}>
               支持多附件切换与缩放
             </Tag>
           </div>
+          {isMultiMode && (
+            <div
+              style={{
+                padding: '6px 12px',
+                background: '#fff',
+                borderBottom: '1px solid #e2e8f0',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                flexShrink: 0,
+                flexWrap: 'wrap',
+              }}
+            >
+              <Text type="secondary" style={{ fontSize: 12, flexShrink: 0 }}>
+                切换原件：
+              </Text>
+              <Select
+                size="small"
+                value={Math.min(activeReportIndex, reportList.length - 1)}
+                style={{ minWidth: 200, maxWidth: 280 }}
+                onChange={(val) => setActiveReportIndex(val)}
+                options={reportList.map((item, idx) => {
+                  const name = item.reportName || item.alias || `体检报告 ${idx + 1}`
+                  const dt = item.reportTime || item.uploadTime || ''
+                  return {
+                    value: idx,
+                    label: dt ? `报告 ${idx + 1} · ${dt} · ${name}` : `报告 ${idx + 1} · ${name}`,
+                  }
+                })}
+              />
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  overflowX: 'auto',
+                  flex: 1,
+                  minWidth: 0,
+                  padding: '2px 0',
+                }}
+              >
+                {reportList.map((item, idx) => {
+                  const isActive = idx === Math.min(activeReportIndex, reportList.length - 1)
+                  const name = item.reportName || item.alias || `报告 ${idx + 1}`
+                  const dt = item.reportTime || item.uploadTime || ''
+                  return (
+                    <Button
+                      key={String(item.reportId ?? item.id ?? idx)}
+                      size="small"
+                      type={isActive ? 'primary' : 'default'}
+                      onClick={() => setActiveReportIndex(idx)}
+                      style={{ flexShrink: 0, fontSize: 12, borderRadius: 12 }}
+                    >
+                      {dt ? `${idx + 1}. ${dt}` : `${idx + 1}. ${name}`}
+                    </Button>
+                  )
+                })}
+              </div>
+            </div>
+          )}
           <div style={{ flex: 1, minHeight: 0 }}>
             <ReportAttachmentViewer
               visible={visible}
-              report={report}
+              report={activeReport}
               showAttachmentBar={true}
               enableArrowNavigation={false}
               height="100%"

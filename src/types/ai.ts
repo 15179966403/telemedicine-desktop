@@ -177,3 +177,38 @@ export interface SaveReportAiRecordInput {
   interpretation_model?: string | null
   interpretation_updated_at?: string | null
 }
+
+export interface MultiReportSnapshotItem {
+  report_id: string
+  report_name?: string | null
+  report_time?: string | null
+  medical_org?: string | null
+}
+
+export interface ReportMultiInterpretation {
+  id: string
+  patient_id: string
+  report_ids_json: string
+  report_set_key: string
+  reports_snapshot_json?: string | null
+  title?: string | null
+  custom_prompt?: string | null
+  interpretation_text?: string | null
+  reasoning_content?: string | null
+  interpretation_model?: string | null
+  interpretation_updated_at?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface SaveReportMultiInterpretationInput {
+  patient_id: string
+  report_ids: string[]
+  reports_snapshot_json?: string | null
+  title?: string | null
+  custom_prompt?: string | null
+  interpretation_text?: string | null
+  reasoning_content?: string | null
+  interpretation_model?: string | null
+  interpretation_updated_at?: string | null
+}
