@@ -1,1 +1,0 @@
-export { PatientTagManager } from './PatientTagManager'

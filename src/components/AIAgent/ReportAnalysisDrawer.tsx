@@ -6,7 +6,7 @@
 // 3. 可点击“放大核对与修正”打开左原件右可视化表格分屏弹窗，逐份校对并保存至本地 SQLite
 // 4. 医生填写补充要求后主动触发解读（默认启用深度思考，末尾不附带提示语；同一报告组合重新生成覆盖保存）
 // 5. 在多行文本域或“对照原件审改”弹窗中核对修改，保存至本地 SQLite，并一键复制微信友好纯文本发群
-import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react'
+import React, { useState, useEffect, useRef, useMemo, useCallback, Suspense, lazy } from 'react'
 import {
   Drawer,
   List,
@@ -59,8 +59,13 @@ import {
   type MultiReportInterpretationItem,
 } from '@/services/ai/reportInterpretation'
 import { MedicalReportPreviewModal } from '@/components/MedicalReportPreviewModal'
-import { OcrVerifyModal } from './OcrVerifyModal'
-import { InterpretationVerifyModal } from './InterpretationVerifyModal'
+
+const OcrVerifyModal = lazy(() =>
+  import('./OcrVerifyModal').then((m) => ({ default: m.OcrVerifyModal }))
+)
+const InterpretationVerifyModal = lazy(() =>
+  import('./InterpretationVerifyModal').then((m) => ({ default: m.InterpretationVerifyModal }))
+)
 import { API_BASE_URL } from '@/utils/constants'
 import { normalizeReportFileUrls, resolveRemoteFileUrl } from '@/utils/helpers'
 import type {
@@ -345,6 +350,15 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
     }
   }, [patientIdStr])
 
+  const applyMultiRecordState = useCallback((rec?: ReportMultiInterpretation | null) => {
+    setMultiCustomPrompt(rec?.custom_prompt || '')
+    setMultiInterpretationText(rec?.interpretation_text || '')
+    setMultiInterpretationDirty(false)
+    setMultiReasoningContent(rec?.reasoning_content || '')
+    setMultiInterpretationModel(rec?.interpretation_model || '')
+    setMultiInterpretationUpdatedAt(rec?.interpretation_updated_at || null)
+  }, [])
+
   const applyMatchedMultiRecord = useCallback(
     (ids: string[], historyList: ReportMultiInterpretation[]) => {
       if (autoSaveTimerRef.current) {
@@ -352,33 +366,13 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
         autoSaveTimerRef.current = null
       }
       if (ids.length < 2) {
-        setMultiCustomPrompt('')
-        setMultiInterpretationText('')
-        setMultiInterpretationDirty(false)
-        setMultiReasoningContent('')
-        setMultiInterpretationModel('')
-        setMultiInterpretationUpdatedAt(null)
+        applyMultiRecordState(null)
         return
       }
       const setKey = buildReportSetKey(ids)
-      const matched = historyList.find((item) => item.report_set_key === setKey)
-      if (matched) {
-        setMultiCustomPrompt(matched.custom_prompt || '')
-        setMultiInterpretationText(matched.interpretation_text || '')
-        setMultiInterpretationDirty(false)
-        setMultiReasoningContent(matched.reasoning_content || '')
-        setMultiInterpretationModel(matched.interpretation_model || '')
-        setMultiInterpretationUpdatedAt(matched.interpretation_updated_at || null)
-      } else {
-        setMultiCustomPrompt('')
-        setMultiInterpretationText('')
-        setMultiInterpretationDirty(false)
-        setMultiReasoningContent('')
-        setMultiInterpretationModel('')
-        setMultiInterpretationUpdatedAt(null)
-      }
+      applyMultiRecordState(historyList.find((item) => item.report_set_key === setKey) || null)
     },
-    []
+    [applyMultiRecordState]
   )
 
   const ensureMultiReportDetails = useCallback(
@@ -694,13 +688,7 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
     setMultiSelectedIds(availableIds)
     const targetReps = reports.filter((r) => availableIds.includes(getReportKey(r)))
     await ensureMultiReportDetails(targetReps, false)
-    // 直接回显历史记录内容（即使有报告被删除也能看到原文）
-    setMultiCustomPrompt(record.custom_prompt || '')
-    setMultiInterpretationText(record.interpretation_text || '')
-    setMultiInterpretationDirty(false)
-    setMultiReasoningContent(record.reasoning_content || '')
-    setMultiInterpretationModel(record.interpretation_model || '')
-    setMultiInterpretationUpdatedAt(record.interpretation_updated_at || null)
+    applyMultiRecordState(record)
   }
 
   const handleDeleteMultiHistory = async (record: ReportMultiInterpretation) => {
@@ -726,154 +714,10 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
     return { total, completed, failed, pending }
   }, [attachments])
 
-  // 单份模式：顺序识别指定附件列表
-  const runOcrSequence = async (ocrMode: 'pending_or_failed' | 'failed_only' | 'all') => {
-    if (!selectedReport || !patientIdStr) return
-    const keyReady = await aiService.getApiKeyStatus()
-    setIsApiKeyConfigured(keyReady)
-    if (!keyReady) {
-      message.warning('请先在“系统设置”中配置有效的 DeepSeek API Key')
-      return
-    }
-
-    const reportIdStr = getReportKey(selectedReport)
-    if (!reportIdStr) return
-
-    let targets: ReportOcrAttachment[] = []
-    if (ocrMode === 'all') {
-      targets = attachments.slice()
-    } else if (ocrMode === 'failed_only') {
-      targets = attachments.filter((a) => a.status === 'failed')
-    } else {
-      targets = attachments.filter((a) => a.status === 'pending' || a.status === 'failed')
-    }
-
-    targets.sort((a, b) => a.attachment_index - b.attachment_index)
-    if (targets.length === 0) {
-      message.info('当前没有需要识别的附件')
-      return
-    }
-
-    stopOcrRef.current = false
-    setIsRecognizing(true)
-    setRecognizingReportId(reportIdStr)
-    setOcrProgress({ current: 0, total: targets.length })
-
-    // 先保存报告元信息，确保汇总列表有完整名称与日期
-    await aiService
-      .saveReportAiRecord({
-        report_id: reportIdStr,
-        patient_id: patientIdStr,
-        report_name: selectedReport.reportName || selectedReport.alias || '体检报告',
-        report_time: selectedReport.reportTime || selectedReport.uploadTime || null,
-        medical_org: selectedReport.medicalOrg || null,
-      })
-      .catch(() => {})
-
-    let successCount = 0
-    let failCount = 0
-
-    try {
-      for (let i = 0; i < targets.length; i++) {
-        if (stopOcrRef.current) break
-
-        const att = targets[i]
-        setRecognizingIndex(att.attachment_index)
-        setOcrProgress({ current: i + 1, total: targets.length })
-
-        try {
-          const updated = await aiService.recognizeReportAttachment({
-            reportId: reportIdStr,
-            patientId: patientIdStr,
-            attachmentIndex: att.attachment_index,
-            fileUrl: att.file_url,
-            purpose: 'rich_layout_recognition',
-          })
-
-          if (updated.status === 'completed') {
-            successCount++
-          } else {
-            failCount++
-          }
-
-          const latest = await aiService.getReportAiDetail(reportIdStr)
-          setAttachments(latest.attachments || [])
-          setOcrText(latest.record?.ocr_combined_text || '')
-          setMultiDetailsMap((prev) => {
-            const next = { ...prev, [reportIdStr]: latest }
-            multiDetailsMapRef.current = next
-            return next
-          })
-          await refreshSummaries()
-        } catch (err: unknown) {
-          failCount++
-          const reason = err instanceof Error ? err.message : String(err)
-          message.error(`第 ${att.attachment_index + 1} 个附件识别异常: ${reason}`)
-          if (reason.includes('未配置')) {
-            break
-          }
-        }
-      }
-
-      if (stopOcrRef.current) {
-        message.info(`已停止识别，本次已完成 ${successCount} 个附件并已存入本地数据库`)
-      } else if (failCount === 0) {
-        message.success(`全部 ${successCount} 个附件识别完成，已缓存到本地数据库`)
-      } else {
-        message.warning(
-          `识别完成：成功 ${successCount} 个，失败 ${failCount} 个，可点击“仅重试失败附件”继续`
-        )
-      }
-    } finally {
-      setIsRecognizing(false)
-      setRecognizingIndex(null)
-      setRecognizingReportId(null)
-      setOcrProgress(null)
-    }
-  }
-
-  // 多份联合模式：跨报告批量补齐未识别或失败附件（跳过已完成附件，零重复扣费）
-  const runMultiOcrSequence = async (ocrMode: 'pending_or_failed' | 'failed_only') => {
-    if (!patientIdStr || multiSelectedReports.length === 0) return
-    const keyReady = await aiService.getApiKeyStatus()
-    setIsApiKeyConfigured(keyReady)
-    if (!keyReady) {
-      message.warning('请先在“系统设置”中配置有效的 DeepSeek API Key')
-      return
-    }
-
-    await ensureMultiReportDetails(multiSelectedReports, false)
-
-    const queue: Array<{
-      report: MedicalReport
-      reportId: string
-      attachment: ReportOcrAttachment
-    }> = []
-
-    for (const rep of multiSelectedReports) {
-      const repId = getReportKey(rep)
-      if (!repId) continue
-      const detail = multiDetailsMapRef.current[repId]
-      const atts = (detail?.attachments || [])
-        .slice()
-        .sort((a, b) => a.attachment_index - b.attachment_index)
-      for (const att of atts) {
-        if (ocrMode === 'failed_only' && att.status === 'failed') {
-          queue.push({ report: rep, reportId: repId, attachment: att })
-        } else if (
-          ocrMode === 'pending_or_failed' &&
-          (att.status === 'pending' || att.status === 'failed')
-        ) {
-          queue.push({ report: rep, reportId: repId, attachment: att })
-        }
-      }
-    }
-
-    if (queue.length === 0) {
-      message.info('所选报告的附件均已完成识别，可直接生成联合解读')
-      return
-    }
-
+  const executeOcrQueue = async (
+    queue: Array<{ report: MedicalReport; reportId: string; attachment: ReportOcrAttachment }>,
+    isMulti: boolean
+  ) => {
     stopOcrRef.current = false
     setIsRecognizing(true)
     setOcrProgress({ current: 0, total: queue.length })
@@ -893,7 +737,7 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
         setOcrProgress({
           current: i + 1,
           total: queue.length,
-          label: `${repName} · 附件 ${attachment.attachment_index + 1}`,
+          label: isMulti ? `${repName} · 附件 ${attachment.attachment_index + 1}` : undefined,
         })
 
         if (!savedMetaIds.has(reportId)) {
@@ -918,11 +762,8 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
             purpose: 'rich_layout_recognition',
           })
 
-          if (updated.status === 'completed') {
-            successCount++
-          } else {
-            failCount++
-          }
+          if (updated.status === 'completed') successCount++
+          else failCount++
 
           const latest = await aiService.getReportAiDetail(reportId)
           setMultiDetailsMap((prev) => {
@@ -938,20 +779,26 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
         } catch (err: unknown) {
           failCount++
           const reason = err instanceof Error ? err.message : String(err)
-          message.error(`${repName} 附件 ${attachment.attachment_index + 1} 识别异常: ${reason}`)
-          if (reason.includes('未配置')) {
-            break
-          }
+          message.error(
+            isMulti
+              ? `${repName} 附件 ${attachment.attachment_index + 1} 识别异常: ${reason}`
+              : `第 ${attachment.attachment_index + 1} 个附件识别异常: ${reason}`
+          )
+          if (reason.includes('未配置')) break
         }
       }
 
       if (stopOcrRef.current) {
-        message.info(`已停止批量识别，本次已完成 ${successCount} 个附件并已存入本地数据库`)
+        message.info(`已停止识别，本次已完成 ${successCount} 个附件并已存入本地数据库`)
       } else if (failCount === 0) {
-        message.success(`所选报告共 ${successCount} 个待识别附件已全部完成`)
+        message.success(
+          isMulti
+            ? `所选报告共 ${successCount} 个待识别附件已全部完成`
+            : `全部 ${successCount} 个附件识别完成，已缓存到本地数据库`
+        )
       } else {
         message.warning(
-          `批量识别结束：成功 ${successCount} 个，失败 ${failCount} 个，可点击“仅重试失败附件”继续`
+          `识别完成：成功 ${successCount} 个，失败 ${failCount} 个，可点击“仅重试失败附件”继续`
         )
       }
     } finally {
@@ -960,6 +807,71 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
       setRecognizingReportId(null)
       setOcrProgress(null)
     }
+  }
+
+  const runOcrSequence = async (ocrMode: 'pending_or_failed' | 'failed_only' | 'all') => {
+    if (!selectedReport || !patientIdStr) return
+    const keyReady = await aiService.getApiKeyStatus()
+    setIsApiKeyConfigured(keyReady)
+    if (!keyReady) {
+      message.warning('请先在“系统设置”中配置有效的 DeepSeek API Key')
+      return
+    }
+    const reportIdStr = getReportKey(selectedReport)
+    if (!reportIdStr) return
+
+    const targets = attachments
+      .filter((a) =>
+        ocrMode === 'all'
+          ? true
+          : ocrMode === 'failed_only'
+            ? a.status === 'failed'
+            : a.status === 'pending' || a.status === 'failed'
+      )
+      .sort((a, b) => a.attachment_index - b.attachment_index)
+
+    if (targets.length === 0) {
+      message.info('当前没有需要识别的附件')
+      return
+    }
+    await executeOcrQueue(
+      targets.map((att) => ({ report: selectedReport, reportId: reportIdStr, attachment: att })),
+      false
+    )
+  }
+
+  const runMultiOcrSequence = async (ocrMode: 'pending_or_failed' | 'failed_only') => {
+    if (!patientIdStr || multiSelectedReports.length === 0) return
+    const keyReady = await aiService.getApiKeyStatus()
+    setIsApiKeyConfigured(keyReady)
+    if (!keyReady) {
+      message.warning('请先在“系统设置”中配置有效的 DeepSeek API Key')
+      return
+    }
+    await ensureMultiReportDetails(multiSelectedReports, false)
+
+    const queue: Array<{ report: MedicalReport; reportId: string; attachment: ReportOcrAttachment }> = []
+    for (const rep of multiSelectedReports) {
+      const repId = getReportKey(rep)
+      if (!repId) continue
+      const atts = (multiDetailsMapRef.current[repId]?.attachments || [])
+        .slice()
+        .sort((a, b) => a.attachment_index - b.attachment_index)
+      for (const att of atts) {
+        if (
+          (ocrMode === 'failed_only' && att.status === 'failed') ||
+          (ocrMode === 'pending_or_failed' && (att.status === 'pending' || att.status === 'failed'))
+        ) {
+          queue.push({ report: rep, reportId: repId, attachment: att })
+        }
+      }
+    }
+
+    if (queue.length === 0) {
+      message.info('所选报告的附件均已完成识别，可直接生成联合解读')
+      return
+    }
+    await executeOcrQueue(queue, true)
   }
 
   const handleStopOcr = () => {
@@ -1280,14 +1192,22 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
     }, 900)
   }
 
-  // 单份模式生成解读报告
-  const handleGenerateInterpretation = async () => {
-    if (!selectedReport || !patientIdStr) return
-    if (!ocrText.trim()) {
-      message.warning('请先识别体检报告内容，再生成解读')
-      return
-    }
-
+  const executeInterpretationStream = async (opts: {
+    requestId: string
+    sessionId: string
+    messages: Array<{ role: string; content: string }>
+    promptText: string
+    setContent: (val: string) => void
+    setReasoning: (val: string) => void
+    setModel: (val: string) => void
+    clearDirty: () => void
+    persistFn: (
+      text: string,
+      extra: { reasoning: string; model: string; prompt: string; silent: boolean }
+    ) => Promise<any>
+    doneToast: string
+    errPrefix: string
+  }) => {
     const keyReady = await aiService.getApiKeyStatus()
     setIsApiKeyConfigured(keyReady)
     if (!keyReady) {
@@ -1300,64 +1220,80 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
       autoSaveTimerRef.current = null
     }
 
-    const reportIdStr = getReportKey(selectedReport)
     const config = await aiService.getAIConfig()
     const currentModel = config.model || DEFAULT_MODEL
 
-    const messages = buildReportInterpretationMessages({
-      patient,
-      customer,
-      report: selectedReport,
-      ocrText,
-      customPrompt,
-    })
-
-    const requestId = `report_interp_${reportIdStr}_${Date.now()}`
-    activeStreamRequestRef.current = requestId
+    activeStreamRequestRef.current = opts.requestId
     setIsGenerating(true)
-    setInterpretationText('')
-    setReasoningContent('')
-    setInterpretationModel(currentModel)
-    setInterpretationDirty(false)
+    opts.setContent('')
+    opts.setReasoning('')
+    opts.setModel(currentModel)
+    opts.clearDirty()
 
     let contentAcc = ''
     let reasoningAcc = ''
+    let rafId: number | null = null
+
+    const flushFrame = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId)
+        rafId = null
+      }
+      opts.setReasoning(reasoningAcc)
+      opts.setContent(contentAcc)
+    }
+
+    const scheduleFrame = () => {
+      if (rafId !== null) return
+      rafId = requestAnimationFrame(() => {
+        rafId = null
+        if (activeStreamRequestRef.current === opts.requestId) {
+          opts.setReasoning(reasoningAcc)
+          opts.setContent(contentAcc)
+        }
+      })
+    }
 
     try {
       const cleanup = await aiService.startStreamChat(
         {
-          requestId,
-          sessionId: `report_${reportIdStr}`,
-          messages,
+          requestId: opts.requestId,
+          sessionId: opts.sessionId,
+          messages: opts.messages,
           temperature: 0.3,
           thinking: { type: 'enabled' },
         },
         (chunk) => {
-          if (activeStreamRequestRef.current !== requestId) return
+          if (activeStreamRequestRef.current !== opts.requestId) return
 
+          let dirty = false
           if (chunk.delta_reasoning) {
             reasoningAcc += chunk.delta_reasoning
-            setReasoningContent(reasoningAcc)
+            dirty = true
           }
           if (chunk.delta_content) {
             contentAcc += chunk.delta_content
-            setInterpretationText(contentAcc)
+            dirty = true
+          }
+          if (dirty && !chunk.done && !chunk.error) {
+            scheduleFrame()
           }
 
           if (chunk.error) {
+            flushFrame()
             setIsGenerating(false)
             activeStreamRequestRef.current = null
             stopStreamCleanupRef.current = null
             if (contentAcc.trim()) {
-              persistInterpretation(contentAcc, {
+              opts.persistFn(contentAcc, {
                 reasoning: reasoningAcc,
                 model: currentModel,
-                prompt: customPrompt,
+                prompt: opts.promptText,
                 silent: true,
               })
             }
             if (!chunk.error.includes('已中止')) {
-              message.error(`生成解读失败: ${chunk.error}`)
+              message.error(`${opts.errPrefix}失败: ${chunk.error}`)
             } else {
               message.info('已停止生成')
             }
@@ -1365,28 +1301,58 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
           }
 
           if (chunk.done) {
+            flushFrame()
             setIsGenerating(false)
             activeStreamRequestRef.current = null
             stopStreamCleanupRef.current = null
             const finalText = contentAcc.trim()
-            setInterpretationText(finalText)
-            persistInterpretation(finalText, {
-              reasoning: reasoningAcc.trim(),
-              model: currentModel,
-              prompt: customPrompt,
-              silent: true,
-            }).then(() => {
-              message.success('体检报告解读生成完成，已保存至本地数据库')
-            })
+            opts.setContent(finalText)
+            opts
+              .persistFn(finalText, {
+                reasoning: reasoningAcc.trim(),
+                model: currentModel,
+                prompt: opts.promptText,
+                silent: true,
+              })
+              .then(() => message.success(opts.doneToast))
           }
         }
       )
       stopStreamCleanupRef.current = cleanup
     } catch (err: unknown) {
+      if (rafId !== null) cancelAnimationFrame(rafId)
       setIsGenerating(false)
       activeStreamRequestRef.current = null
-      message.error(`发起解读请求失败: ${err instanceof Error ? err.message : String(err)}`)
+      message.error(`发起${opts.errPrefix}请求失败: ${err instanceof Error ? err.message : String(err)}`)
     }
+  }
+
+  const handleGenerateInterpretation = async () => {
+    if (!selectedReport || !patientIdStr) return
+    if (!ocrText.trim()) {
+      message.warning('请先识别体检报告内容，再生成解读')
+      return
+    }
+    const reportIdStr = getReportKey(selectedReport)
+    await executeInterpretationStream({
+      requestId: `report_interp_${reportIdStr}_${Date.now()}`,
+      sessionId: `report_${reportIdStr}`,
+      messages: buildReportInterpretationMessages({
+        patient,
+        customer,
+        report: selectedReport,
+        ocrText,
+        customPrompt,
+      }),
+      promptText: customPrompt,
+      setContent: setInterpretationText,
+      setReasoning: setReasoningContent,
+      setModel: setInterpretationModel,
+      clearDirty: () => setInterpretationDirty(false),
+      persistFn: persistInterpretation,
+      doneToast: '体检报告解读生成完成，已保存至本地数据库',
+      errPrefix: '解读',
+    })
   }
 
   // 多份联合模式生成解读报告（同一组合覆盖保存）
@@ -1396,116 +1362,33 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
       message.warning('请至少勾选 2 份同一客户的体检报告进行联合解读')
       return
     }
-
     const readyItems: MultiReportInterpretationItem[] = multiReportEntries
       .filter((entry) => entry.ocrText.length > 0)
-      .map((entry) => ({
-        report: entry.report,
-        ocrText: entry.ocrText,
-      }))
+      .map((entry) => ({ report: entry.report, ocrText: entry.ocrText }))
 
     if (readyItems.length < 2) {
       message.warning('至少需要 2 份已识别正文的报告才能联合解读，请先点击“一键识别待处理附件”')
       return
     }
 
-    const keyReady = await aiService.getApiKeyStatus()
-    setIsApiKeyConfigured(keyReady)
-    if (!keyReady) {
-      message.warning('请先在“系统设置”中配置有效的 DeepSeek API Key')
-      return
-    }
-
-    if (autoSaveTimerRef.current) {
-      clearTimeout(autoSaveTimerRef.current)
-      autoSaveTimerRef.current = null
-    }
-
-    const config = await aiService.getAIConfig()
-    const currentModel = config.model || DEFAULT_MODEL
-
-    const messages = buildMultiReportInterpretationMessages({
-      patient,
-      customer,
-      reports: readyItems,
-      customPrompt: multiCustomPrompt,
+    await executeInterpretationStream({
+      requestId: `multi_report_interp_${patientIdStr}_${Date.now()}`,
+      sessionId: `multi_report_${patientIdStr}`,
+      messages: buildMultiReportInterpretationMessages({
+        patient,
+        customer,
+        reports: readyItems,
+        customPrompt: multiCustomPrompt,
+      }),
+      promptText: multiCustomPrompt,
+      setContent: setMultiInterpretationText,
+      setReasoning: setMultiReasoningContent,
+      setModel: setMultiInterpretationModel,
+      clearDirty: () => setMultiInterpretationDirty(false),
+      persistFn: persistMultiInterpretation,
+      doneToast: '多份体检报告联合解读生成完成，已保存至本地数据库',
+      errPrefix: '联合解读',
     })
-
-    const requestId = `multi_report_interp_${patientIdStr}_${Date.now()}`
-    activeStreamRequestRef.current = requestId
-    setIsGenerating(true)
-    setMultiInterpretationText('')
-    setMultiReasoningContent('')
-    setMultiInterpretationModel(currentModel)
-    setMultiInterpretationDirty(false)
-
-    let contentAcc = ''
-    let reasoningAcc = ''
-
-    try {
-      const cleanup = await aiService.startStreamChat(
-        {
-          requestId,
-          sessionId: `multi_report_${patientIdStr}`,
-          messages,
-          temperature: 0.3,
-          thinking: { type: 'enabled' },
-        },
-        (chunk) => {
-          if (activeStreamRequestRef.current !== requestId) return
-
-          if (chunk.delta_reasoning) {
-            reasoningAcc += chunk.delta_reasoning
-            setMultiReasoningContent(reasoningAcc)
-          }
-          if (chunk.delta_content) {
-            contentAcc += chunk.delta_content
-            setMultiInterpretationText(contentAcc)
-          }
-
-          if (chunk.error) {
-            setIsGenerating(false)
-            activeStreamRequestRef.current = null
-            stopStreamCleanupRef.current = null
-            if (contentAcc.trim()) {
-              persistMultiInterpretation(contentAcc, {
-                reasoning: reasoningAcc,
-                model: currentModel,
-                prompt: multiCustomPrompt,
-                silent: true,
-              })
-            }
-            if (!chunk.error.includes('已中止')) {
-              message.error(`生成联合解读失败: ${chunk.error}`)
-            } else {
-              message.info('已停止生成')
-            }
-            return
-          }
-
-          if (chunk.done) {
-            setIsGenerating(false)
-            activeStreamRequestRef.current = null
-            stopStreamCleanupRef.current = null
-            const finalText = contentAcc.trim()
-            setMultiInterpretationText(finalText)
-            persistMultiInterpretation(finalText, {
-              reasoning: reasoningAcc.trim(),
-              model: currentModel,
-              prompt: multiCustomPrompt,
-              silent: true,
-            }).then(() => {
-              message.success('多份体检报告联合解读生成完成，已保存至本地数据库')
-            })
-          }
-        }
-      )
-      stopStreamCleanupRef.current = cleanup
-    } catch (err: unknown) {
-      setIsGenerating(false)
-      activeStreamRequestRef.current = null
-      message.error(`发起联合解读请求失败: ${err instanceof Error ? err.message : String(err)}`)
-    }
   }
 
   const handleStopGeneration = async () => {
@@ -2739,42 +2622,50 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
         zIndex={1200}
       />
 
-      {/* OCR 宽屏分屏对照校对弹窗（左原件预览 + 右所见即所得表格/Markdown 编辑器） */}
-      <OcrVerifyModal
-        visible={verifyVisible}
-        report={verifyModalReport}
-        attachments={verifyModalAttachments}
-        combinedOcrText={verifyModalOcrText}
-        saving={savingRecord}
-        initialAttachmentIndex={verifyInitialIndex}
-        onSaveAttachment={handleSaveOcrAttachment}
-        onSaveCombinedText={handleSaveOcrCombinedText}
-        onClose={() => {
-          setVerifyVisible(false)
-          setVerifyTargetReportId(null)
-        }}
-        zIndex={1220}
-      />
+      {/* OCR 宽屏分屏对照校对弹窗（按需异步加载 TipTap 编辑器） */}
+      {verifyVisible && (
+        <Suspense fallback={null}>
+          <OcrVerifyModal
+            visible={verifyVisible}
+            report={verifyModalReport}
+            attachments={verifyModalAttachments}
+            combinedOcrText={verifyModalOcrText}
+            saving={savingRecord}
+            initialAttachmentIndex={verifyInitialIndex}
+            onSaveAttachment={handleSaveOcrAttachment}
+            onSaveCombinedText={handleSaveOcrCombinedText}
+            onClose={() => {
+              setVerifyVisible(false)
+              setVerifyTargetReportId(null)
+            }}
+            zIndex={1220}
+          />
+        </Suspense>
+      )}
 
-      {/* AI 解读对照原件审改弹窗（单份/多份自适应：左原件自由翻阅与切换报告 + 右微信群纯文本编辑） */}
-      <InterpretationVerifyModal
-        visible={interpretVerifyVisible}
-        report={mode === 'multi' ? multiSelectedReports[0] || null : selectedReport}
-        reports={mode === 'multi' ? multiSelectedReports : undefined}
-        titleSubtitle={
-          mode === 'multi' ? buildMultiReportTitle(multiSelectedReports) : undefined
-        }
-        interpretationText={activeInterpretationText}
-        reasoningContent={activeReasoningContent}
-        ocrText={mode === 'multi' ? multiCombinedOcrPreview : ocrText}
-        interpretationModel={activeInterpretationModel}
-        interpretationUpdatedAt={activeInterpretationUpdatedAt}
-        hasUnsavedChanges={activeInterpretationDirty}
-        saving={savingRecord}
-        onSave={handleSaveInterpretationFromModal}
-        onClose={() => setInterpretVerifyVisible(false)}
-        zIndex={1220}
-      />
+      {/* AI 解读对照原件审改弹窗 */}
+      {interpretVerifyVisible && (
+        <Suspense fallback={null}>
+          <InterpretationVerifyModal
+            visible={interpretVerifyVisible}
+            report={mode === 'multi' ? multiSelectedReports[0] || null : selectedReport}
+            reports={mode === 'multi' ? multiSelectedReports : undefined}
+            titleSubtitle={
+              mode === 'multi' ? buildMultiReportTitle(multiSelectedReports) : undefined
+            }
+            interpretationText={activeInterpretationText}
+            reasoningContent={activeReasoningContent}
+            ocrText={mode === 'multi' ? multiCombinedOcrPreview : ocrText}
+            interpretationModel={activeInterpretationModel}
+            interpretationUpdatedAt={activeInterpretationUpdatedAt}
+            hasUnsavedChanges={activeInterpretationDirty}
+            saving={savingRecord}
+            onSave={handleSaveInterpretationFromModal}
+            onClose={() => setInterpretVerifyVisible(false)}
+            zIndex={1220}
+          />
+        </Suspense>
+      )}
     </>
   )
 }

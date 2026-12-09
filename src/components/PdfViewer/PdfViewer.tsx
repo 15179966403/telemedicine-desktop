@@ -1,13 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react'
-import {
-  Spin,
-  Button,
-  Space,
-  Tooltip,
-  Tag,
-  Alert,
-  Watermark,
-} from 'antd'
+import { Spin, Button, Space, Tooltip, Tag, Alert, Watermark } from 'antd'
 import {
   ZoomInOutlined,
   ZoomOutOutlined,
@@ -21,27 +13,18 @@ import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import { ReportFileService } from '@/services/reportFileService'
 
-// 配置本地 PDF.js Worker 路径（优先使用 Vite 打包 URL，兜底使用 public 静态资源）
 if (typeof window !== 'undefined') {
-  pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl || '/pdfjs/pdf.worker.min.mjs'
+  pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl
 }
 
 export interface PdfViewerProps {
-  /** PDF 远程 URL 或本地绝对路径 */
   fileUrl?: string
-  /** 外部直接提供的 PDF 二进制数据 */
   fileData?: Uint8Array | null
-  /** 工具栏标题 */
   title?: string
-  /** 加载失败时的附加操作按钮（如外部打开/下载） */
   fallbackActions?: React.ReactNode
-  /** 合规水印文字（支持多行数组） */
   watermarkText?: string | string[]
-  /** 容器自定义高度 */
   height?: string | number
-  /** 类名 */
   className?: string
-  /** 样式 */
   style?: React.CSSProperties
 }
 
@@ -50,183 +33,224 @@ interface PageItemProps {
   pageNum: number
   scale: number
   rotation: number
+  baseSize: { width: number; height: number }
+  scrollRoot: HTMLDivElement | null
 }
 
-// 单页渲染子组件（支持的高清 DPR 适配与渲染任务取消）
-const PdfPageItem: React.FC<PageItemProps> = ({
-  pdfDoc,
-  pageNum,
-  scale,
-  rotation,
-}) => {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null)
-  const renderTaskRef = useRef<any>(null)
-  const [pageLoading, setPageLoading] = useState(true)
-  const [pageError, setPageError] = useState<string | null>(null)
-  const [retryToken, setRetryToken] = useState(0)
+// 视口虚拟化单页渲染组件：仅渲染视口及上下 600px 缓冲区内的页面，离屏自动释放高分屏 Canvas 显存
+const PdfPageItem: React.FC<PageItemProps> = React.memo(
+  ({ pdfDoc, pageNum, scale, rotation, baseSize, scrollRoot }) => {
+    const wrapperRef = useRef<HTMLDivElement | null>(null)
+    const canvasRef = useRef<HTMLCanvasElement | null>(null)
+    const renderTaskRef = useRef<any>(null)
+    // 首屏前 2 页立即激活渲染，其余页面通过 IntersectionObserver 按需激活
+    const [inViewport, setInViewport] = useState(() => pageNum <= 2)
+    const [pageLoading, setPageLoading] = useState(false)
+    const [pageError, setPageError] = useState<string | null>(null)
+    const [retryToken, setRetryToken] = useState(0)
 
-  useEffect(() => {
-    let isCancelled = false
+    const swapped = rotation % 180 !== 0
+    const estWidth = Math.max(240, Math.floor((swapped ? baseSize.height : baseSize.width) * scale))
+    const estHeight = Math.max(200, Math.floor((swapped ? baseSize.width : baseSize.height) * scale))
+    const [boxSize, setBoxSize] = useState<{ width: number; height: number } | null>(null)
 
-    const renderPage = async () => {
-      try {
-        setPageLoading(true)
-        setPageError(null)
-        const page: PDFPageProxy = await pdfDoc.getPage(pageNum)
-        if (isCancelled || !canvasRef.current) return
+    useEffect(() => {
+      setBoxSize(null)
+    }, [pdfDoc, scale, rotation])
 
-        const canvas = canvasRef.current
-        const context = canvas.getContext('2d', { alpha: false })
-        if (!context) {
-          throw new Error('无法初始化 PDF 画布上下文')
+    useEffect(() => {
+      const node = wrapperRef.current
+      if (!node || typeof IntersectionObserver === 'undefined') {
+        setInViewport(true)
+        return
+      }
+      const observer = new IntersectionObserver(
+        entries => {
+          for (const entry of entries) {
+            if (entry.target === node) {
+              setInViewport(entry.isIntersecting)
+            }
+          }
+        },
+        {
+          root: scrollRoot,
+          rootMargin: '600px 0px',
+          threshold: 0,
         }
+      )
+      observer.observe(node)
+      return () => observer.disconnect()
+    }, [scrollRoot])
 
-        // 结合当前旋转角度与缩放倍率生成视口
-        const effectiveRotation = (((page.rotate || 0) + rotation) % 360 + 360) % 360
-        const viewport = page.getViewport({ scale, rotation: effectiveRotation })
-
-        // 高清屏支持：按照 devicePixelRatio 缩放 canvas 画布尺寸
-        const dpr = window.devicePixelRatio || 1
-        canvas.width = Math.floor(viewport.width * dpr)
-        canvas.height = Math.floor(viewport.height * dpr)
-        canvas.style.width = `${Math.floor(viewport.width)}px`
-        canvas.style.height = `${Math.floor(viewport.height)}px`
-
-        context.imageSmoothingEnabled = true
-        context.imageSmoothingQuality = 'high'
-        context.scale(dpr, dpr)
-
-        // 如果存在上一次未完成的渲染任务，先取消
+    useEffect(() => {
+      if (!inViewport) {
         if (renderTaskRef.current) {
           try {
             renderTaskRef.current.cancel()
-          } catch {
-            // ignore
+          } catch {}
+          renderTaskRef.current = null
+        }
+        if (canvasRef.current) {
+          canvasRef.current.width = 0
+          canvasRef.current.height = 0
+        }
+        return
+      }
+
+      let isCancelled = false
+
+      const renderPage = async () => {
+        try {
+          setPageLoading(true)
+          setPageError(null)
+          const page: PDFPageProxy = await pdfDoc.getPage(pageNum)
+          if (isCancelled || !canvasRef.current) return
+
+          const canvas = canvasRef.current
+          const context = canvas.getContext('2d', { alpha: false })
+          if (!context) throw new Error('无法初始化 PDF 画布上下文')
+
+          const effectiveRotation = (((page.rotate || 0) + rotation) % 360 + 360) % 360
+          const viewport = page.getViewport({ scale, rotation: effectiveRotation })
+          const cssW = Math.floor(viewport.width)
+          const cssH = Math.floor(viewport.height)
+          setBoxSize({ width: cssW, height: cssH })
+
+          const dpr = window.devicePixelRatio || 1
+          canvas.width = Math.floor(viewport.width * dpr)
+          canvas.height = Math.floor(viewport.height * dpr)
+          canvas.style.width = `${cssW}px`
+          canvas.style.height = `${cssH}px`
+
+          context.imageSmoothingEnabled = true
+          context.imageSmoothingQuality = 'high'
+          context.scale(dpr, dpr)
+
+          if (renderTaskRef.current) {
+            try {
+              renderTaskRef.current.cancel()
+            } catch {}
           }
-        }
 
-        const renderContext = {
-          canvasContext: context,
-          viewport,
-        }
-
-        const task = page.render(renderContext)
-        renderTaskRef.current = task
-
-        await task.promise
-        if (!isCancelled) {
+          const task = page.render({ canvasContext: context, viewport })
+          renderTaskRef.current = task
+          await task.promise
+          if (!isCancelled) setPageLoading(false)
+        } catch (err: any) {
+          if (isCancelled || err?.name === 'RenderingCancelledException') return
+          setPageError(err?.message || `第 ${pageNum} 页渲染失败`)
           setPageLoading(false)
         }
-      } catch (err: any) {
-        if (isCancelled || err?.name === 'RenderingCancelledException') {
-          return
-        }
-        setPageError(err?.message || `第 ${pageNum} 页渲染失败`)
-        setPageLoading(false)
       }
-    }
 
-    renderPage()
+      renderPage()
 
-    return () => {
-      isCancelled = true
-      if (renderTaskRef.current) {
-        try {
-          renderTaskRef.current.cancel()
-        } catch {
-          // ignore
+      return () => {
+        isCancelled = true
+        if (renderTaskRef.current) {
+          try {
+            renderTaskRef.current.cancel()
+          } catch {}
         }
       }
-    }
-  }, [pdfDoc, pageNum, scale, rotation, retryToken])
+    }, [inViewport, pdfDoc, pageNum, scale, rotation, retryToken])
 
-  return (
-    <div
-      style={{
-        position: 'relative',
-        marginBottom: 16,
-        boxShadow: '0 4px 16px rgba(0, 0, 0, 0.15)',
-        borderRadius: 4,
-        overflow: 'hidden',
-        background: '#fff',
-        display: 'inline-block',
-        minWidth: pageError ? 360 : undefined,
-        minHeight: pageError ? 200 : undefined,
-      }}
-    >
-      {pageLoading && (
-        <div
-          style={{
-            position: 'absolute',
-            top: 0,
-            left: 0,
-            right: 0,
-            bottom: 0,
-            background: 'rgba(255, 255, 255, 0.7)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            zIndex: 2,
-          }}
-        >
-          <Spin size="small" />
-        </div>
-      )}
-      {pageError && (
-        <div
-          style={{
-            position: 'absolute',
-            top: 0,
-            left: 0,
-            right: 0,
-            bottom: 0,
-            background: 'rgba(255, 255, 255, 0.96)',
-            display: 'flex',
-            flexDirection: 'column',
-            alignItems: 'center',
-            justifyContent: 'center',
-            padding: 16,
-            gap: 8,
-            zIndex: 3,
-            textAlign: 'center',
-          }}
-        >
-          <Alert
-            type="warning"
-            showIcon
-            message={`第 ${pageNum} 页渲染失败`}
-            description={pageError}
-            action={
-              <Button
-                size="small"
-                icon={<ReloadOutlined />}
-                onClick={() => setRetryToken(prev => prev + 1)}
-              >
-                重试本页
-              </Button>
-            }
-          />
-        </div>
-      )}
-      <canvas ref={canvasRef} style={{ display: 'block' }} />
+    const displayW = boxSize?.width ?? estWidth
+    const displayH = boxSize?.height ?? estHeight
+
+    return (
       <div
+        ref={wrapperRef}
         style={{
-          position: 'absolute',
-          bottom: 6,
-          right: 10,
-          background: 'rgba(0, 0, 0, 0.45)',
-          color: '#fff',
-          padding: '2px 8px',
-          borderRadius: 10,
-          fontSize: 11,
-          pointerEvents: 'none',
+          position: 'relative',
+          marginBottom: 16,
+          boxShadow: '0 4px 16px rgba(0, 0, 0, 0.15)',
+          borderRadius: 4,
+          overflow: 'hidden',
+          background: '#fff',
+          width: displayW,
+          height: displayH,
+          marginLeft: 'auto',
+          marginRight: 'auto',
         }}
       >
-        第 {pageNum} 页
+        {inViewport ? (
+          <canvas ref={canvasRef} style={{ display: 'block' }} />
+        ) : null}
+
+        {(pageLoading || !inViewport) && !pageError && (
+          <div
+            style={{
+              position: 'absolute',
+              inset: 0,
+              background: inViewport ? 'rgba(255, 255, 255, 0.7)' : '#f8fafc',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              zIndex: 2,
+            }}
+          >
+            {inViewport ? (
+              <Spin size="small" />
+            ) : (
+              <span style={{ color: '#94a3b8', fontSize: 12 }}>第 {pageNum} 页</span>
+            )}
+          </div>
+        )}
+
+        {pageError && (
+          <div
+            style={{
+              position: 'absolute',
+              inset: 0,
+              background: 'rgba(255, 255, 255, 0.96)',
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              padding: 16,
+              gap: 8,
+              zIndex: 3,
+              textAlign: 'center',
+            }}
+          >
+            <Alert
+              type="warning"
+              showIcon
+              message={`第 ${pageNum} 页渲染失败`}
+              description={pageError}
+              action={
+                <Button
+                  size="small"
+                  icon={<ReloadOutlined />}
+                  onClick={() => setRetryToken(prev => prev + 1)}
+                >
+                  重试本页
+                </Button>
+              }
+            />
+          </div>
+        )}
+
+        <div
+          style={{
+            position: 'absolute',
+            bottom: 6,
+            right: 10,
+            background: 'rgba(0, 0, 0, 0.45)',
+            color: '#fff',
+            padding: '2px 8px',
+            borderRadius: 10,
+            fontSize: 11,
+            pointerEvents: 'none',
+          }}
+        >
+          第 {pageNum} 页
+        </div>
       </div>
-    </div>
-  )
-}
+    )
+  }
+)
 
 export const PdfViewer: React.FC<PdfViewerProps> = ({
   fileUrl,
@@ -242,6 +266,10 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null)
   const [numPages, setNumPages] = useState<number>(0)
+  const [baseSize, setBaseSize] = useState<{ width: number; height: number }>({
+    width: 595,
+    height: 842,
+  })
   const [scale, setScale] = useState<number>(1.15)
   const [rotation, setRotation] = useState<number>(0)
 
@@ -251,7 +279,6 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   const pdfDocRef = useRef<PDFDocumentProxy | null>(null)
   const reportFileService = ReportFileService.getInstance()
 
-  // 加载 PDF 数据并解析
   const loadPdf = useCallback(async () => {
     if (!fileUrl && !fileData) {
       loadSeqRef.current += 1
@@ -266,13 +293,10 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     }
 
     const seq = ++loadSeqRef.current
-
     if (loadingTaskRef.current) {
       try {
         loadingTaskRef.current.destroy()
-      } catch {
-        // ignore
-      }
+      } catch {}
       loadingTaskRef.current = null
     }
 
@@ -280,28 +304,17 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       setLoading(true)
       setErrorMsg(null)
 
-      let bytes: Uint8Array
-      if (fileData) {
-        bytes = fileData
-      } else if (fileUrl) {
-        // 调用后端 Tauri 命令获取字节，彻底规避跨域与 WebView2 iframe 限制
-        bytes = await reportFileService.getPdfFileBytes(fileUrl)
-      } else {
-        return
-      }
+      const bytes = fileData
+        ? fileData
+        : fileUrl
+          ? await reportFileService.getPdfFileBytes(fileUrl)
+          : null
 
-      if (seq !== loadSeqRef.current) return
+      if (seq !== loadSeqRef.current || !bytes) return
+      if (bytes.length === 0) throw new Error('未获取到有效的 PDF 数据流')
 
-      if (!bytes || bytes.length === 0) {
-        throw new Error('未获取到有效的 PDF 数据流')
-      }
-
-      // 拷贝一份独立缓冲区，防止 PDF.js Worker transfer 后导致外部 fileData 被 detach
-      const safeBytes = new Uint8Array(bytes)
-
-      // 创建 PDF.js 加载任务，配置中文字体与标准字体映射表路径
       const loadingTask = pdfjsLib.getDocument({
-        data: safeBytes,
+        data: new Uint8Array(bytes),
         cMapUrl: '/pdfjs/cmaps/',
         cMapPacked: true,
         standardFontDataUrl: '/pdfjs/standard_fonts/',
@@ -314,6 +327,16 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         return
       }
 
+      try {
+        const firstPage = await doc.getPage(1)
+        const vp = firstPage.getViewport({ scale: 1, rotation: firstPage.rotate || 0 })
+        if (vp.width > 0 && vp.height > 0) {
+          setBaseSize({ width: vp.width, height: vp.height })
+        }
+      } catch {
+        // fallback A4 size
+      }
+
       if (pdfDocRef.current && pdfDocRef.current !== doc) {
         pdfDocRef.current.destroy().catch(() => {})
       }
@@ -324,11 +347,9 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       if (seq !== loadSeqRef.current) return
       setErrorMsg(err?.message || 'PDF 解析失败，请重试')
     } finally {
-      if (seq === loadSeqRef.current) {
-        setLoading(false)
-      }
+      if (seq === loadSeqRef.current) setLoading(false)
     }
-  }, [fileUrl, fileData])
+  }, [fileUrl, fileData, reportFileService])
 
   useEffect(() => {
     loadPdf()
@@ -337,9 +358,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       if (loadingTaskRef.current) {
         try {
           loadingTaskRef.current.destroy()
-        } catch {
-          // ignore
-        }
+        } catch {}
         loadingTaskRef.current = null
       }
       if (pdfDocRef.current) {
@@ -349,25 +368,6 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     }
   }, [loadPdf])
 
-  // 缩放操作
-  const handleZoomIn = () => {
-    setScale(prev => Math.min(Number((prev + 0.15).toFixed(2)), 3.0))
-  }
-
-  const handleZoomOut = () => {
-    setScale(prev => Math.max(Number((prev - 0.15).toFixed(2)), 0.5))
-  }
-
-  const handleResetZoom = () => {
-    setScale(1.15)
-    setRotation(0)
-  }
-
-  const handleRotate = () => {
-    setRotation(prev => (prev + 90) % 360)
-  }
-
-  // 适应宽度计算
   const handleFitWidth = async () => {
     if (!pdfDoc || !containerRef.current) return
     try {
@@ -378,10 +378,10 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         const fitScale = Number((containerWidth / viewport.width).toFixed(2))
         setScale(Math.max(0.5, Math.min(fitScale, 3.0)))
       }
-    } catch (err) {
-      console.warn('Fit width calculation failed:', err)
-    }
+    } catch {}
   }
+
+  const docKey = pdfDoc?.fingerprints?.[0] || 'doc'
 
   const content = (
     <div
@@ -439,11 +439,13 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         <div style={{ display: 'inline-block' }}>
           {Array.from({ length: numPages }, (_, i) => i + 1).map(pageNum => (
             <PdfPageItem
-              key={`${pdfDoc.fingerprints?.[0] || 'doc'}-p${pageNum}-${scale}-${rotation}`}
+              key={`${docKey}-p${pageNum}`}
               pdfDoc={pdfDoc}
               pageNum={pageNum}
               scale={scale}
               rotation={rotation}
+              baseSize={baseSize}
+              scrollRoot={containerRef.current}
             />
           ))}
         </div>
@@ -467,7 +469,6 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         ...style,
       }}
     >
-      {/* 顶部工具栏 */}
       <div
         style={{
           display: 'flex',
@@ -498,7 +499,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
                 ghost
                 icon={<ZoomOutOutlined />}
                 disabled={scale <= 0.5 || !pdfDoc}
-                onClick={handleZoomOut}
+                onClick={() => setScale(prev => Math.max(Number((prev - 0.15).toFixed(2)), 0.5))}
               />
             </Tooltip>
             <span
@@ -521,7 +522,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
                 ghost
                 icon={<ZoomInOutlined />}
                 disabled={scale >= 3.0 || !pdfDoc}
-                onClick={handleZoomIn}
+                onClick={() => setScale(prev => Math.min(Number((prev + 0.15).toFixed(2)), 3.0))}
               />
             </Tooltip>
           </Space.Compact>
@@ -544,7 +545,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
               ghost
               icon={<RotateRightOutlined />}
               disabled={!pdfDoc}
-              onClick={handleRotate}
+              onClick={() => setRotation(prev => (prev + 90) % 360)}
             >
               旋转
             </Button>
@@ -556,7 +557,10 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
               ghost
               icon={<ReloadOutlined />}
               disabled={!pdfDoc}
-              onClick={handleResetZoom}
+              onClick={() => {
+                setScale(1.15)
+                setRotation(0)
+              }}
             >
               重置
             </Button>
@@ -564,7 +568,6 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         </Space>
       </div>
 
-      {/* 渲染区域（可带水印） */}
       {watermarkText ? (
         <Watermark
           content={watermarkText}

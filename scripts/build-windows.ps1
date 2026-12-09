@@ -1,7 +1,4 @@
-# Set WiX path to use cached version
-$env:WIX = "$env:USERPROFILE\.tauri\WixTools"
+﻿Write-Host "Building Windows NSIS (.exe) installer..." -ForegroundColor Green
 
-Write-Host "Using WiX from: $env:WIX" -ForegroundColor Green
-
-# Run the build
-npm run tauri build -- --target x86_64-pc-windows-msvc
+# 统一只产出 NSIS (.exe) 安装包，配合固定 installMode 与升级识别实现同目录无感覆盖升级
+npm run tauri build -- --bundles nsis --target x86_64-pc-windows-msvc

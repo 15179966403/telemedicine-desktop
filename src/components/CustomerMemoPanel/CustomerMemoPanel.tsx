@@ -9,7 +9,7 @@ import {
   PlusOutlined,
   SaveOutlined,
 } from '@ant-design/icons'
-import { format } from 'date-fns'
+import dayjs from 'dayjs'
 import type { CustomerMemoImage, CustomerRecord } from '@/types'
 import { CustomerMemoService } from '@/services/customerMemoService'
 import { formatFileSize } from '@/utils/compression'
@@ -34,8 +34,8 @@ function describeError(err: unknown): string {
 
 function formatTime(value: string | null): string {
   if (!value) return ''
-  const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? '' : format(date, 'yyyy-MM-dd HH:mm')
+  const parsed = dayjs(value)
+  return parsed.isValid() ? parsed.format('YYYY-MM-DD HH:mm') : ''
 }
 
 /** 从拖进来的文件里挑出照片；其他文件（文档、压缩包等）不处理 */

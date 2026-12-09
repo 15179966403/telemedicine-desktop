@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "健康管理桌面端",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "identifier": "com.telemedicine.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -70,7 +70,15 @@
         "language": "zh-CN",
         "template": null
       },
-      "nsis": null
+      "nsis": {
+        "template": "./windows/installer.nsi",
+        "installerIcon": "icons/icon.ico",
+        "installMode": "currentUser",
+        "languages": [
+          "SimpChinese"
+        ],
+        "displayLanguageSelector": false
+      }
     },
     "macOS": {
       "minimumSystemVersion": "10.13",

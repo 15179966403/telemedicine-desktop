@@ -163,7 +163,7 @@ export const OcrVerifyModal: React.FC<OcrVerifyModalProps> = ({
 
   useEffect(() => {
     if (pillRefs.current[activeIndex]) {
-      pillRefs.current[activeIndex]?.scrollIntoView({
+      pillRefs.current[activeIndex]?.scrollIntoView?.({
         behavior: 'smooth',
         inline: 'center',
         block: 'nearest',

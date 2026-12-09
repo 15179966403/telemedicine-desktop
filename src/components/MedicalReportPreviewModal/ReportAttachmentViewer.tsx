@@ -175,7 +175,7 @@ export const ReportAttachmentViewer: React.FC<ReportAttachmentViewerProps> = ({
   // 当选中的附件变更时，自动平滑横向滚动，确保高亮项居中可见（支持 19+ 份超多附件）
   useEffect(() => {
     if (showAttachmentBar && itemRefs.current[activeUrlIndex]) {
-      itemRefs.current[activeUrlIndex]?.scrollIntoView({
+      itemRefs.current[activeUrlIndex]?.scrollIntoView?.({
         behavior: 'smooth',
         inline: 'center',
         block: 'nearest',

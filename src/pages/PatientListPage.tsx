@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react'
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import {
   Layout,
   Card,
@@ -42,12 +42,19 @@ import {
   EditHealthSchemeModal,
   HealthSchemePreviewModal,
   canDoctorOperateScheme,
+  downloadAndArchiveScheme,
+  openSchemeLocalFolder,
+  renderSchemeAuditTag,
 } from '@/components/HealthScheme'
 import { usePatients, useAuth } from '@/hooks'
-import { DictService, DictItem, PatientService, ReportFileService } from '@/services'
-import type { CustomerRecord, ServiceRecord, HealthSchemeRecord, HealthSchemeQueryParams } from '@/types'
+import { DictService, DictItem, PatientService } from '@/services'
+import type {
+  CustomerRecord,
+  ServiceRecord,
+  HealthSchemeRecord,
+  HealthSchemeQueryParams,
+} from '@/types'
 import type { ColumnsType } from 'antd/es/table'
-import { downloadFile, buildHealthSchemeFileName } from '@/utils/helpers'
 import dayjs from 'dayjs'
 import './PatientListPage.css'
 
@@ -55,12 +62,19 @@ const { Header, Content } = Layout
 const { Title, Text } = Typography
 const { Option } = Select
 
+function resolveServiceFilterParams(statusKey: string) {
+  if (statusKey === 'in_service') return { status: [3] as number[], isSelect: undefined }
+  if (statusKey === 'expiring_soon') return { status: [3] as number[], isSelect: 1 }
+  if (statusKey === 'wait_service') return { status: [2] as number[], isSelect: undefined }
+  if (statusKey === 'ended') return { status: [4] as number[], isSelect: undefined }
+  return { status: undefined, isSelect: undefined }
+}
+
 export const PatientListPage: React.FC = () => {
   const { user } = useAuth()
   const {
     activeTab,
     setActiveTab,
-    // 客户档案列表
     customers,
     customerTotal,
     customerLoading,
@@ -70,13 +84,11 @@ export const PatientListPage: React.FC = () => {
     customerDrawerVisible,
     openCustomerDrawer,
     closeCustomerDrawer,
-    // 服务到期提醒
     serviceRecords,
     serviceTotal,
     serviceLoading,
     serviceParams,
     fetchServiceRecords,
-    // 预约与随访日历
     appointments,
     appointmentLoading,
     selectedDate,
@@ -90,37 +102,28 @@ export const PatientListPage: React.FC = () => {
     closeAppointmentModal,
   } = usePatients()
 
-  // 客户列表筛选输入态
   const [customerSearchName, setCustomerSearchName] = useState('')
   const [customerSearchMobile, setCustomerSearchMobile] = useState('')
   const [customerSearchGender, setCustomerSearchGender] = useState<number | undefined>(undefined)
 
-  // 服务记录筛选输入态
   const [serviceSearchUser, setServiceSearchUser] = useState('')
   const [serviceSearchMobile, setServiceSearchMobile] = useState('')
   const [serviceStatusFilter, setServiceStatusFilter] = useState<string>('all')
   const [serviceSearchCodeType, setServiceSearchCodeType] = useState<string | undefined>(undefined)
   const [serviceSearchRecordsType, setServiceSearchRecordsType] = useState<string | undefined>(undefined)
 
-  // 字典数据 (对齐后台 serviceExpirationReminder.vue)
   const [codeTypeOptions, setCodeTypeOptions] = useState<DictItem[]>([])
   const [recordsTypeOptions, setRecordsTypeOptions] = useState<DictItem[]>([])
 
-  // 顶层全局统计看板指标（独立于表格内检索条件和分页，全局持久保持真实值）
   const [globalStats, setGlobalStats] = useState({
     totalCustomers: 0,
     inServiceCount: 0,
     expiringSoonCount: 0,
   })
   const [statsLoading, setStatsLoading] = useState(false)
-
-  // 预填快速设置提醒客户
   const [presetCustomerForAppt, setPresetCustomerForAppt] = useState<CustomerRecord | null>(null)
-
-  // 体检报告文件存储路径与清理配置弹窗
   const [storageModalVisible, setStorageModalVisible] = useState(false)
 
-  // 健管方案全局列表状态
   const [globalSchemes, setGlobalSchemes] = useState<HealthSchemeRecord[]>([])
   const [globalSchemeTotal, setGlobalSchemeTotal] = useState(0)
   const [globalSchemeLoading, setGlobalSchemeLoading] = useState(false)
@@ -131,7 +134,6 @@ export const PatientListPage: React.FC = () => {
   const [schemeSearchAuditStatus, setSchemeSearchAuditStatus] = useState<string>('all')
   const [schemeSearchRecordsType, setSchemeSearchRecordsType] = useState<string>('all')
 
-  // 方案弹窗控制
   const [globalSchemePreview, setGlobalSchemePreview] = useState<HealthSchemeRecord | null>(null)
   const [globalSchemeEdit, setGlobalSchemeEdit] = useState<HealthSchemeRecord | null>(null)
   const [globalSchemeAudit, setGlobalSchemeAudit] = useState<HealthSchemeRecord | null>(null)
@@ -140,7 +142,8 @@ export const PatientListPage: React.FC = () => {
   const [globalAuditVisible, setGlobalAuditVisible] = useState(false)
   const [globalDownloadingSchemeId, setGlobalDownloadingSchemeId] = useState<string | number | null>(null)
 
-  // 拉取健管方案全局列表
+  const loadedTabsRef = useRef<Set<string>>(new Set())
+
   const fetchGlobalSchemes = useCallback(
     async (overrideParams?: HealthSchemeQueryParams) => {
       setGlobalSchemeLoading(true)
@@ -151,25 +154,18 @@ export const PatientListPage: React.FC = () => {
           customerName: overrideParams?.customerName ?? (schemeSearchCustomerName || undefined),
           mobile: overrideParams?.mobile ?? (schemeSearchMobile || undefined),
         }
-        const activeStatus = overrideParams?.auditStatus !== undefined
-          ? overrideParams.auditStatus
-          : schemeSearchAuditStatus
-        if (activeStatus && activeStatus !== 'all') {
-          params.auditStatus = activeStatus
-        }
+        const activeStatus =
+          overrideParams?.auditStatus !== undefined ? overrideParams.auditStatus : schemeSearchAuditStatus
+        if (activeStatus && activeStatus !== 'all') params.auditStatus = activeStatus
 
-        const activeRecordsType = overrideParams?.recordsType !== undefined
-          ? overrideParams.recordsType
-          : schemeSearchRecordsType
-        if (activeRecordsType && activeRecordsType !== 'all') {
-          params.recordsType = activeRecordsType
-        }
+        const activeRecordsType =
+          overrideParams?.recordsType !== undefined ? overrideParams.recordsType : schemeSearchRecordsType
+        if (activeRecordsType && activeRecordsType !== 'all') params.recordsType = activeRecordsType
 
         const res = await PatientService.getInstance().fetchHealthSchemeList(params)
         setGlobalSchemes(res.rows || [])
         setGlobalSchemeTotal(res.total || 0)
-      } catch (err) {
-        console.warn('fetchGlobalSchemes error:', err)
+      } catch {
         setGlobalSchemes([])
       } finally {
         setGlobalSchemeLoading(false)
@@ -205,52 +201,23 @@ export const PatientListPage: React.FC = () => {
     })
   }
 
+  const bumpGlobalSchemeDownload = (schemeId: string | number) => {
+    setGlobalSchemes(prev =>
+      prev.map(item =>
+        item.id === schemeId ? { ...item, doctorDownload: (item.doctorDownload || 0) + 1 } : item
+      )
+    )
+  }
+
   const handleDownloadGlobalScheme = async (record: HealthSchemeRecord) => {
-    const pdfUrl = record.doctorFileUrl || record.fileUrl
-    if (!pdfUrl) {
+    if (!record.doctorFileUrl && !record.fileUrl) {
       message.warning('该方案暂无有效 PDF 附件文件')
       return
     }
-
     try {
       setGlobalDownloadingSchemeId(record.id)
-      const custName = record.customerName || record.userName || '客户'
-      const custMobile = record.mobile || ''
-      const custId = record.customerId || record.id || ''
-      const fileName = buildHealthSchemeFileName(record)
-
-      let downloadedLocally = false
-      try {
-        const res = await ReportFileService.getInstance().downloadSchemeFile({
-          customerName: custName,
-          mobile: custMobile,
-          customerId: custId,
-          schemeId: record.id,
-          fileUrl: pdfUrl,
-          fileName,
-        })
-        if (res.success) {
-          downloadedLocally = true
-        }
-      } catch (err) {
-        console.warn('Tauri 方案本地下载失败，降级浏览器下载:', err)
-      }
-
-      if (!downloadedLocally) {
-        downloadFile(pdfUrl, fileName)
-      }
-
-      if (record.id) {
-        await PatientService.getInstance().recordHealthSchemeDownload(record.id)
-        setGlobalSchemes(prev =>
-          prev.map(item =>
-            item.id === record.id
-              ? { ...item, doctorDownload: (item.doctorDownload || 0) + 1 }
-              : item
-          )
-        )
-      }
-
+      await downloadAndArchiveScheme(record)
+      if (record.id) bumpGlobalSchemeDownload(record.id)
       message.success('方案已保存至客户专属文件夹，并记录系统下载计数')
     } catch (err) {
       message.error(`下载失败: ${err instanceof Error ? err.message : String(err)}`)
@@ -259,115 +226,73 @@ export const PatientListPage: React.FC = () => {
     }
   }
 
-  // 全局方案定位本地目录
   const handleOpenGlobalSchemeFolder = async (record: HealthSchemeRecord) => {
-    const custName = record.customerName || record.userName || '客户'
-    const custMobile = record.mobile || ''
-    const custId = record.customerId || record.id || ''
-    const fileName = buildHealthSchemeFileName(record)
     try {
-      const st = await ReportFileService.getInstance().checkSchemeStatus({
-        customerName: custName,
-        mobile: custMobile,
-        customerId: custId,
-        schemeId: record.id,
-        fileName,
-      })
-      await ReportFileService.getInstance().openLocalFolder(
-        st.schemeDir,
-        st.exists ? st.localPath : undefined
-      )
-    } catch (err) {
+      await openSchemeLocalFolder(record)
+    } catch {
       message.error('定位方案文件夹失败')
     }
   }
 
-  // 拉取全局看板统计数据（不受表格检索条件过滤与分页影响）
   const fetchGlobalStats = useCallback(async () => {
     setStatsLoading(true)
     const patientService = PatientService.getInstance()
     try {
       const [custRes, inServiceRes, expiringRes] = await Promise.allSettled([
-        // 1. 获取管理的客户档案全局总数 (无任何过滤条件)
         patientService.fetchCustomerList({ pageNum: 1, pageSize: 1 }),
-        // 2. 获取服务进行中客户全局总数 (status: [3])
         patientService.fetchServiceRecordList({ pageNum: 1, pageSize: 1, status: [3] }),
-        // 3. 获取即将到期服务全局总数 (status: [3], isSelect: 1，完全对齐后台数据库统计口径)
         patientService.fetchServiceRecordList({ pageNum: 1, pageSize: 1, status: [3], isSelect: 1 }),
       ])
-
-      let totalCustomers = 0
-      if (custRes.status === 'fulfilled' && custRes.value) {
-        totalCustomers = custRes.value.total || 0
-      }
-
-      let inServiceCount = 0
-      if (inServiceRes.status === 'fulfilled' && inServiceRes.value) {
-        inServiceCount = inServiceRes.value.total || 0
-      }
-
-      let expiringSoonCount = 0
-      if (expiringRes.status === 'fulfilled' && expiringRes.value) {
-        expiringSoonCount = expiringRes.value.total || 0
-      }
-
       setGlobalStats(prev => ({
-        totalCustomers: totalCustomers || prev.totalCustomers,
-        inServiceCount: inServiceCount || prev.inServiceCount,
-        expiringSoonCount: expiringSoonCount || prev.expiringSoonCount,
+        totalCustomers:
+          (custRes.status === 'fulfilled' ? custRes.value?.total : 0) || prev.totalCustomers,
+        inServiceCount:
+          (inServiceRes.status === 'fulfilled' ? inServiceRes.value?.total : 0) || prev.inServiceCount,
+        expiringSoonCount:
+          (expiringRes.status === 'fulfilled' ? expiringRes.value?.total : 0) || prev.expiringSoonCount,
       }))
-    } catch (err) {
-      console.warn('Fetch global overview stats error:', err)
     } finally {
       setStatsLoading(false)
     }
   }, [])
 
-  // 初始化加载数据并拉取字典与全局看板指标
+  // 首屏仅拉取全局统计、字典与今日预约计数，其余列表 Tab 按激活状态按需懒加载
   useEffect(() => {
-    fetchCustomers({ pageNum: 1, pageSize: 20 })
-    fetchServiceRecords({ pageNum: 1, pageSize: 20 })
-    fetchAppointments()
     fetchGlobalStats()
-    fetchGlobalSchemes({ pageNum: 1, pageSize: 20 })
+    fetchAppointments()
+    loadedTabsRef.current.add('calendar')
 
-    // 拉取服务类型与客户标识字典
     const dictService = DictService.getInstance()
-    Promise.all([
-      dictService.getDicts('service_type'),
-      dictService.getDicts('bank_service_label'),
-    ])
+    Promise.all([dictService.getDicts('service_type'), dictService.getDicts('bank_service_label')])
       .then(([codes, records]) => {
         setCodeTypeOptions(codes)
         setRecordsTypeOptions(records.filter(item => item.dictValue !== '1'))
       })
-      .catch(err => {
-        console.warn('获取系统字典失败，使用内置默认字典:', err)
-      })
-  }, [fetchGlobalStats])
+      .catch(() => {})
+  }, [fetchGlobalStats, fetchAppointments])
 
-  // 今日随访预约日程统计（基于医生整体日程日历）
+  useEffect(() => {
+    if (loadedTabsRef.current.has(activeTab)) return
+    loadedTabsRef.current.add(activeTab)
+    if (activeTab === 'customerList') fetchCustomers({ pageNum: 1, pageSize: 20 })
+    else if (activeTab === 'serviceExpiration') fetchServiceRecords({ pageNum: 1, pageSize: 20 })
+    else if (activeTab === 'schemes') fetchGlobalSchemes({ pageNum: 1, pageSize: 20 })
+  }, [activeTab, fetchCustomers, fetchServiceRecords, fetchGlobalSchemes])
+
   const todayApptsCount = useMemo(() => {
     const todayStr = dayjs().format('YYYY-MM-DD')
-    return appointments.filter(
-      a => a.reservationDate === todayStr && a.status !== 2
-    ).length
+    return appointments.filter(a => a.reservationDate === todayStr && a.status !== 2).length
   }, [appointments])
 
-  // 处理刷新当前页面
   const handleRefreshAll = () => {
     fetchGlobalStats()
-    if (activeTab === 'customerList') {
-      fetchCustomers()
-    } else if (activeTab === 'serviceExpiration') {
-      fetchServiceRecords()
-    } else {
-      fetchAppointments()
-    }
+    if (activeTab === 'customerList') fetchCustomers()
+    else if (activeTab === 'serviceExpiration') fetchServiceRecords()
+    else if (activeTab === 'schemes') fetchGlobalSchemes()
+    else fetchAppointments()
     message.success('已刷新最新数据')
   }
 
-  // 1. 客户列表查询与重置
   const handleCustomerQuery = () => {
     fetchCustomers({
       pageNum: 1,
@@ -381,68 +306,26 @@ export const PatientListPage: React.FC = () => {
     setCustomerSearchName('')
     setCustomerSearchMobile('')
     setCustomerSearchGender(undefined)
-    fetchCustomers({
+    fetchCustomers({ pageNum: 1, customerName: '', mobile: '', gender: undefined })
+  }
+
+  const triggerServiceFetch = (statusKey: string) => {
+    const { status, isSelect } = resolveServiceFilterParams(statusKey)
+    fetchServiceRecords({
       pageNum: 1,
-      customerName: '',
-      mobile: '',
-      gender: undefined,
+      status,
+      isSelect,
+      remainingDays: undefined,
+      userName: serviceSearchUser.trim(),
+      mobile: serviceSearchMobile.trim(),
+      codeType: serviceSearchCodeType,
+      recordsType: serviceSearchRecordsType,
     })
   }
 
-  // 2. 服务记录查询与状态切换 (支持状态、姓名、手机号、服务类型字典、客户标识字典联合检索)
   const handleServiceStatusChange = (statusKey: string) => {
     setServiceStatusFilter(statusKey)
-    let statusVal: number[] | undefined = undefined
-    let isSelectVal: number | undefined = undefined
-
-    if (statusKey === 'in_service') {
-      statusVal = [3]
-    } else if (statusKey === 'expiring_soon') {
-      statusVal = [3]
-      isSelectVal = 1
-    } else if (statusKey === 'wait_service') {
-      statusVal = [2]
-    } else if (statusKey === 'ended') {
-      statusVal = [4]
-    }
-
-    fetchServiceRecords({
-      pageNum: 1,
-      status: statusVal,
-      isSelect: isSelectVal,
-      remainingDays: undefined,
-      userName: serviceSearchUser.trim(),
-      mobile: serviceSearchMobile.trim(),
-      codeType: serviceSearchCodeType,
-      recordsType: serviceSearchRecordsType,
-    })
-  }
-
-  const handleServiceQuery = () => {
-    let statusVal: number[] | undefined = undefined
-    let isSelectVal: number | undefined = undefined
-
-    if (serviceStatusFilter === 'in_service') {
-      statusVal = [3]
-    } else if (serviceStatusFilter === 'expiring_soon') {
-      statusVal = [3]
-      isSelectVal = 1
-    } else if (serviceStatusFilter === 'wait_service') {
-      statusVal = [2]
-    } else if (serviceStatusFilter === 'ended') {
-      statusVal = [4]
-    }
-
-    fetchServiceRecords({
-      pageNum: 1,
-      status: statusVal,
-      isSelect: isSelectVal,
-      remainingDays: undefined,
-      userName: serviceSearchUser.trim(),
-      mobile: serviceSearchMobile.trim(),
-      codeType: serviceSearchCodeType,
-      recordsType: serviceSearchRecordsType,
-    })
+    triggerServiceFetch(statusKey)
   }
 
   const handleServiceReset = () => {
@@ -463,31 +346,18 @@ export const PatientListPage: React.FC = () => {
     })
   }
 
-  // 打开快速设置随访提醒弹窗
   const handleOpenQuickReminder = (record: CustomerRecord) => {
     setPresetCustomerForAppt(record)
     openAppointmentModal(null)
   }
 
-  // 快捷从未预约列表打开档案
   const handleViewCustomerByMobile = (mobile: string, userName: string) => {
     const existing = customers.find(c => c.mobile === mobile)
-    if (existing) {
-      openCustomerDrawer(existing)
-    } else {
-      openCustomerDrawer({
-        id: `mock_${mobile}`,
-        customerName: userName,
-        mobile,
-      })
-    }
+    openCustomerDrawer(existing || { id: `mock_${mobile}`, customerName: userName, mobile })
   }
 
-  // 从服务记录行安全打开客户档案抽屉（避免将服务记录自身的 id 误传为客户档案 id）
   const openCustomerFromServiceRecord = (record: ServiceRecord) => {
-    const matchedCustomer = record.mobile
-      ? customers.find(c => c.mobile === record.mobile)
-      : undefined
+    const matchedCustomer = record.mobile ? customers.find(c => c.mobile === record.mobile) : undefined
     if (matchedCustomer) {
       openCustomerDrawer(matchedCustomer)
       return
@@ -506,7 +376,6 @@ export const PatientListPage: React.FC = () => {
     })
   }
 
-  // 客户列表表格列定义（保留高辨识度核心列，移除专属多学科团队）
   const customerColumns: ColumnsType<CustomerRecord> = [
     {
       title: '客户名称',
@@ -514,10 +383,7 @@ export const PatientListPage: React.FC = () => {
       key: 'customerName',
       width: 130,
       render: (text, record) => (
-        <span
-          className="customer-name-link"
-          onClick={() => openCustomerDrawer(record)}
-        >
+        <span className="customer-name-link" onClick={() => openCustomerDrawer(record)}>
           {text || '未知客户'}
         </span>
       ),
@@ -533,7 +399,11 @@ export const PatientListPage: React.FC = () => {
             : record.gender === 2 || record.gender === '2'
               ? '女'
               : '-'
-        return <span>{gender} / {record.age ? `${record.age}岁` : '-'}</span>
+        return (
+          <span>
+            {gender} / {record.age ? `${record.age}岁` : '-'}
+          </span>
+        )
       },
     },
     {
@@ -541,9 +411,7 @@ export const PatientListPage: React.FC = () => {
       dataIndex: 'mobile',
       key: 'mobile',
       width: 150,
-      render: text => (
-        <span style={{ fontFamily: 'Consolas, monospace', fontSize: 13 }}>{text || '-'}</span>
-      ),
+      render: text => <span style={{ fontFamily: 'Consolas, monospace', fontSize: 13 }}>{text || '-'}</span>,
     },
     {
       title: '建档时间',
@@ -559,12 +427,7 @@ export const PatientListPage: React.FC = () => {
       fixed: 'right',
       render: (_, record) => (
         <Space size="small">
-          <Button
-            type="link"
-            size="small"
-            icon={<FileTextOutlined />}
-            onClick={() => openCustomerDrawer(record)}
-          >
+          <Button type="link" size="small" icon={<FileTextOutlined />} onClick={() => openCustomerDrawer(record)}>
             查看档案
           </Button>
           <Button
@@ -581,7 +444,6 @@ export const PatientListPage: React.FC = () => {
     },
   ]
 
-  // 服务记录与到期提醒表格列定义（移除客户标识、剩余天数、专属服务团队，新增进群时间与群名）
   const serviceColumns: ColumnsType<ServiceRecord> = [
     {
       title: '客户名称',
@@ -589,10 +451,7 @@ export const PatientListPage: React.FC = () => {
       key: 'userName',
       width: 110,
       render: (text, record) => (
-        <span
-          className="customer-name-link"
-          onClick={() => openCustomerFromServiceRecord(record)}
-        >
+        <span className="customer-name-link" onClick={() => openCustomerFromServiceRecord(record)}>
           {text || '未知客户'}
         </span>
       ),
@@ -649,7 +508,6 @@ export const PatientListPage: React.FC = () => {
       key: 'codeType',
       width: 200,
       render: (_, record) => {
-        // 从 service_type 字典解析真实服务类型名称，杜绝使用硬编码默认值
         const typeLabel = DictService.getInstance().getCodeTypeLabel(record.codeType, codeTypeOptions)
         return (
           <div style={{ lineHeight: 1.4 }}>
@@ -671,17 +529,12 @@ export const PatientListPage: React.FC = () => {
       key: 'servicePeriod',
       width: 195,
       render: (_, record) => {
-        const formatSimpleDate = (val?: string) => {
-          if (!val) return '-'
-          return val.includes(' ') ? val.split(' ')[0] : val
-        }
-        const start = formatSimpleDate(record.serviceStartTime)
-        const end = formatSimpleDate(record.serviceEndTime)
+        const fmt = (val?: string) => (!val ? '-' : val.split(' ')[0])
         return (
           <div style={{ fontSize: 12, color: '#595959', whiteSpace: 'nowrap' }}>
-            <span>{start}</span>
+            <span>{fmt(record.serviceStartTime)}</span>
             <span style={{ margin: '0 4px', color: '#bfbfbf' }}>至</span>
-            <span>{end}</span>
+            <span>{fmt(record.serviceEndTime)}</span>
           </div>
         )
       },
@@ -745,9 +598,17 @@ export const PatientListPage: React.FC = () => {
     },
   ]
 
+  const schemeCustomerFromRecord = (rec: HealthSchemeRecord | null) =>
+    rec
+      ? {
+          customerName: rec.customerName || rec.userName,
+          mobile: rec.mobile,
+          id: rec.customerId || rec.id,
+        }
+      : null
+
   return (
     <div className="patient-manage-page">
-      {/* 顶部导航与工作栏 */}
       <Header className="patient-header">
         <Space size="middle">
           <BackButton />
@@ -755,7 +616,6 @@ export const PatientListPage: React.FC = () => {
             患者与服务管理中心
           </Title>
         </Space>
-
         <Space size="middle">
           <Space>
             <Avatar size="small" icon={<UserOutlined />} style={{ backgroundColor: '#1890ff' }} />
@@ -772,7 +632,6 @@ export const PatientListPage: React.FC = () => {
       </Header>
 
       <Content className="patient-content">
-        {/* 顶部综合看板卡片（显示医生管辖维度的全局真实统计，不被分页或检索条件过滤） */}
         <Row gutter={[16, 16]}>
           <Col xs={12} sm={6}>
             <Card className="stat-card" size="small">
@@ -803,7 +662,10 @@ export const PatientListPage: React.FC = () => {
                 value={globalStats.expiringSoonCount}
                 loading={statsLoading}
                 prefix={<ClockCircleOutlined style={{ color: '#fa8c16', marginRight: 8 }} />}
-                valueStyle={{ color: globalStats.expiringSoonCount > 0 ? '#fa8c16' : '#999', fontWeight: 600 }}
+                valueStyle={{
+                  color: globalStats.expiringSoonCount > 0 ? '#fa8c16' : '#999',
+                  fontWeight: 600,
+                }}
                 suffix={
                   globalStats.expiringSoonCount > 0 ? (
                     <Tag color="warning" className="stat-tag-warning">
@@ -826,7 +688,6 @@ export const PatientListPage: React.FC = () => {
           </Col>
         </Row>
 
-        {/* 主视图区域：多标签切换 */}
         <Card className="main-tabs-card" bordered={false}>
           <Tabs
             activeKey={activeTab}
@@ -843,7 +704,6 @@ export const PatientListPage: React.FC = () => {
                 ),
                 children: (
                   <div>
-                    {/* 客户搜索栏 */}
                     <div className="search-toolbar">
                       <Row gutter={[16, 12]} align="middle">
                         <Col xs={24} sm={8} md={6}>
@@ -871,7 +731,7 @@ export const PatientListPage: React.FC = () => {
                             placeholder="选择性别"
                             style={{ width: '100%' }}
                             value={customerSearchGender}
-                            onChange={val => setCustomerSearchGender(val)}
+                            onChange={setCustomerSearchGender}
                             allowClear
                           >
                             <Option value={1}>男</Option>
@@ -888,8 +748,6 @@ export const PatientListPage: React.FC = () => {
                         </Col>
                       </Row>
                     </div>
-
-                    {/* 客户主表格 */}
                     <Table
                       size="middle"
                       columns={customerColumns}
@@ -905,9 +763,7 @@ export const PatientListPage: React.FC = () => {
                         pageSizeOptions: ['10', '20', '50', '100'],
                         showQuickJumper: true,
                         showTotal: total => `共 ${total} 位客户`,
-                        onChange: (page, pageSize) => {
-                          fetchCustomers({ pageNum: page, pageSize })
-                        },
+                        onChange: (page, pageSize) => fetchCustomers({ pageNum: page, pageSize }),
                       }}
                     />
                   </div>
@@ -923,7 +779,6 @@ export const PatientListPage: React.FC = () => {
                 ),
                 children: (
                   <div>
-                    {/* 服务记录快捷状态过滤器与搜索 (包含字典服务类型与客户标识) */}
                     <div className="search-toolbar">
                       <div style={{ marginBottom: 12 }}>
                         <Radio.Group
@@ -955,14 +810,13 @@ export const PatientListPage: React.FC = () => {
                           <Radio.Button value="ended">服务结束</Radio.Button>
                         </Radio.Group>
                       </div>
-
                       <Row gutter={[12, 12]} align="middle">
                         <Col xs={24} sm={12} md={5}>
                           <Input
                             placeholder="搜索客户姓名"
                             value={serviceSearchUser}
                             onChange={e => setServiceSearchUser(e.target.value)}
-                            onPressEnter={handleServiceQuery}
+                            onPressEnter={() => triggerServiceFetch(serviceStatusFilter)}
                             prefix={<SearchOutlined style={{ color: '#bfbfbf' }} />}
                             allowClear
                           />
@@ -972,7 +826,7 @@ export const PatientListPage: React.FC = () => {
                             placeholder="搜索客户手机号"
                             value={serviceSearchMobile}
                             onChange={e => setServiceSearchMobile(e.target.value)}
-                            onPressEnter={handleServiceQuery}
+                            onPressEnter={() => triggerServiceFetch(serviceStatusFilter)}
                             prefix={<PhoneOutlined style={{ color: '#bfbfbf' }} />}
                             allowClear
                           />
@@ -982,7 +836,7 @@ export const PatientListPage: React.FC = () => {
                             placeholder="服务类型"
                             style={{ width: '100%' }}
                             value={serviceSearchCodeType}
-                            onChange={val => setServiceSearchCodeType(val)}
+                            onChange={setServiceSearchCodeType}
                             allowClear
                           >
                             {codeTypeOptions.map(item => (
@@ -997,7 +851,7 @@ export const PatientListPage: React.FC = () => {
                             placeholder="客户标识"
                             style={{ width: '100%' }}
                             value={serviceSearchRecordsType}
-                            onChange={val => setServiceSearchRecordsType(val)}
+                            onChange={setServiceSearchRecordsType}
                             allowClear
                           >
                             {recordsTypeOptions.map(item => (
@@ -1009,7 +863,11 @@ export const PatientListPage: React.FC = () => {
                         </Col>
                         <Col xs={24} sm={8} md={6}>
                           <Space>
-                            <Button type="primary" icon={<SearchOutlined />} onClick={handleServiceQuery}>
+                            <Button
+                              type="primary"
+                              icon={<SearchOutlined />}
+                              onClick={() => triggerServiceFetch(serviceStatusFilter)}
+                            >
                               查询
                             </Button>
                             <Button onClick={handleServiceReset}>重置</Button>
@@ -1017,8 +875,6 @@ export const PatientListPage: React.FC = () => {
                         </Col>
                       </Row>
                     </div>
-
-                    {/* 服务记录表格 */}
                     <Table
                       size="middle"
                       columns={serviceColumns}
@@ -1034,9 +890,7 @@ export const PatientListPage: React.FC = () => {
                         pageSizeOptions: ['10', '20', '50', '100'],
                         showQuickJumper: true,
                         showTotal: total => `共 ${total} 条服务记录`,
-                        onChange: (page, pageSize) => {
-                          fetchServiceRecords({ pageNum: page, pageSize })
-                        },
+                        onChange: (page, pageSize) => fetchServiceRecords({ pageNum: page, pageSize }),
                       }}
                     />
                   </div>
@@ -1063,18 +917,14 @@ export const PatientListPage: React.FC = () => {
                       setPresetCustomerForAppt(null)
                       openAppointmentModal(null)
                     }}
-                    onEditAppointment={record => {
-                      openAppointmentModal(record)
-                    }}
+                    onEditAppointment={openAppointmentModal}
                     onDeleteAppointment={id => {
-                      deleteAppointment(id).then(() => {
-                        message.success('已删除随访预约记录')
-                      })
+                      deleteAppointment(id).then(() => message.success('已删除随访预约记录'))
                     }}
                     onStatusChange={(record, newStatus) => {
-                      saveAppointment({ ...record, status: newStatus }).then(() => {
+                      saveAppointment({ ...record, status: newStatus }).then(() =>
                         message.success('已标记完成')
-                      })
+                      )
                     }}
                     onRefresh={() => fetchAppointments()}
                     onViewCustomerDetail={handleViewCustomerByMobile}
@@ -1091,7 +941,6 @@ export const PatientListPage: React.FC = () => {
                 ),
                 children: (
                   <div>
-                    {/* 方案搜索栏 */}
                     <div className="search-toolbar">
                       <Row gutter={[16, 12]} align="middle">
                         <Col xs={24} sm={8} md={6}>
@@ -1161,7 +1010,6 @@ export const PatientListPage: React.FC = () => {
                       </Row>
                     </div>
 
-                    {/* 健管方案列表表格 */}
                     <Table
                       dataSource={globalSchemes}
                       rowKey={record => String(record.id)}
@@ -1200,9 +1048,7 @@ export const PatientListPage: React.FC = () => {
                           key: 'customerName',
                           width: 120,
                           render: (name: string, record: HealthSchemeRecord) => (
-                            <span style={{ fontWeight: 500 }}>
-                              {name || record.userName || '-'}
-                            </span>
+                            <span style={{ fontWeight: 500 }}>{name || record.userName || '-'}</span>
                           ),
                         },
                         {
@@ -1218,7 +1064,9 @@ export const PatientListPage: React.FC = () => {
                           key: 'codeType',
                           width: 130,
                           render: (codeType: any) => {
-                            const matched = codeTypeOptions.find(item => String(item.dictValue) === String(codeType))
+                            const matched = codeTypeOptions.find(
+                              item => String(item.dictValue) === String(codeType)
+                            )
                             return matched ? matched.dictLabel : (codeType ?? '-')
                           },
                         },
@@ -1235,24 +1083,7 @@ export const PatientListPage: React.FC = () => {
                           key: 'auditStatus',
                           width: 110,
                           align: 'center',
-                          render: (status: number) => {
-                            switch (status) {
-                              case 0:
-                                return <Tag color="default">待审核</Tag>
-                              case 1:
-                                return <Tag color="cyan">营养师通过</Tag>
-                              case 2:
-                                return <Tag color="error">营养师驳回</Tag>
-                              case 3:
-                                return <Tag color="success">医师通过</Tag>
-                              case 4:
-                                return <Tag color="error">医师驳回</Tag>
-                              case 5:
-                                return <Tag color="warning">数据不全</Tag>
-                              default:
-                                return <Tag>方案已生成</Tag>
-                            }
-                          },
+                          render: (status: number) => renderSchemeAuditTag(status),
                         },
                         {
                           title: '审核医师',
@@ -1272,9 +1103,7 @@ export const PatientListPage: React.FC = () => {
                             <Badge
                               count={count || 0}
                               overflowCount={999}
-                              style={{
-                                backgroundColor: (count || 0) > 0 ? '#52c41a' : '#bfbfbf',
-                              }}
+                              style={{ backgroundColor: (count || 0) > 0 ? '#52c41a' : '#bfbfbf' }}
                             />
                           ),
                         },
@@ -1299,10 +1128,7 @@ export const PatientListPage: React.FC = () => {
                           fixed: 'right',
                           align: 'center',
                           render: (_: any, record: HealthSchemeRecord) => {
-                            const isDownloading = globalDownloadingSchemeId === record.id
-                            const isRegenerating = record.async === 1
                             const allowDoctorAction = canDoctorOperateScheme(record.auditStatus)
-
                             return (
                               <Space size="small" wrap>
                                 <Button
@@ -1311,7 +1137,6 @@ export const PatientListPage: React.FC = () => {
                                   style={{ padding: 0 }}
                                   onClick={() => {
                                     const name = record.customerName || record.userName || '未知客户'
-                                    const phone = record.mobile || ''
                                     if (record.mobile) {
                                       handleViewCustomerByMobile(record.mobile, name)
                                     } else {
@@ -1319,7 +1144,7 @@ export const PatientListPage: React.FC = () => {
                                         id: record.customerId ?? '',
                                         customerId: record.customerId,
                                         customerName: name,
-                                        mobile: phone,
+                                        mobile: '',
                                         ownerPhysicianName: record.ownerPhysicianName || record.doctorName,
                                       })
                                     }
@@ -1356,7 +1181,7 @@ export const PatientListPage: React.FC = () => {
                                     type="link"
                                     size="small"
                                     style={{ padding: 0 }}
-                                    disabled={isRegenerating}
+                                    disabled={record.async === 1}
                                     onClick={() => {
                                       setGlobalSchemeEdit(record)
                                       setGlobalEditVisible(true)
@@ -1369,7 +1194,7 @@ export const PatientListPage: React.FC = () => {
                                   type="link"
                                   size="small"
                                   style={{ padding: 0 }}
-                                  loading={isDownloading}
+                                  loading={globalDownloadingSchemeId === record.id}
                                   onClick={() => handleDownloadGlobalScheme(record)}
                                 >
                                   下载发客户
@@ -1396,19 +1221,10 @@ export const PatientListPage: React.FC = () => {
         </Card>
       </Content>
 
-      {/* 健管方案预览弹窗 */}
       <HealthSchemePreviewModal
         visible={globalPreviewVisible}
         schemeRecord={globalSchemePreview}
-        customer={
-          globalSchemePreview
-            ? {
-                customerName: globalSchemePreview.customerName || globalSchemePreview.userName,
-                mobile: globalSchemePreview.mobile,
-                id: globalSchemePreview.customerId || globalSchemePreview.id,
-              }
-            : null
-        }
+        customer={schemeCustomerFromRecord(globalSchemePreview)}
         onClose={() => {
           setGlobalPreviewVisible(false)
           setGlobalSchemePreview(null)
@@ -1418,18 +1234,9 @@ export const PatientListPage: React.FC = () => {
           setGlobalSchemeEdit(record)
           setGlobalEditVisible(true)
         }}
-        onDownloadSuccess={schemeId => {
-          setGlobalSchemes(prev =>
-            prev.map(item =>
-              item.id === schemeId
-                ? { ...item, doctorDownload: (item.doctorDownload || 0) + 1 }
-                : item
-            )
-          )
-        }}
+        onDownloadSuccess={bumpGlobalSchemeDownload}
       />
 
-      {/* 健管方案医师审核弹窗 */}
       <AuditHealthSchemeModal
         visible={globalAuditVisible}
         schemeRecord={globalSchemeAudit}
@@ -1437,53 +1244,28 @@ export const PatientListPage: React.FC = () => {
           setGlobalAuditVisible(false)
           setGlobalSchemeAudit(null)
         }}
-        onSuccess={() => {
-          fetchGlobalSchemes()
-        }}
+        onSuccess={() => fetchGlobalSchemes()}
       />
 
-      {/* 健管方案快速修改与重生成弹窗（左右对比模式） */}
       <EditHealthSchemeModal
         visible={globalEditVisible}
         schemeRecord={globalSchemeEdit}
-        customer={
-          globalSchemeEdit
-            ? {
-                customerName: globalSchemeEdit.customerName || globalSchemeEdit.userName,
-                mobile: globalSchemeEdit.mobile,
-                id: globalSchemeEdit.customerId || globalSchemeEdit.id,
-              }
-            : null
-        }
+        customer={schemeCustomerFromRecord(globalSchemeEdit)}
         onClose={() => {
           setGlobalEditVisible(false)
           setGlobalSchemeEdit(null)
         }}
-        onSuccess={() => {
-          fetchGlobalSchemes()
-        }}
-        onDownloadSuccess={schemeId => {
-          setGlobalSchemes(prev =>
-            prev.map(item =>
-              item.id === schemeId
-                ? { ...item, doctorDownload: (item.doctorDownload || 0) + 1 }
-                : item
-            )
-          )
-        }}
+        onSuccess={() => fetchGlobalSchemes()}
+        onDownloadSuccess={bumpGlobalSchemeDownload}
       />
 
-      {/* 客户完整档案详情抽屉 */}
       <PatientDetailDrawer
         customer={selectedCustomer}
         visible={customerDrawerVisible}
         onClose={closeCustomerDrawer}
-        onScheduleAppointment={customer => {
-          handleOpenQuickReminder(customer)
-        }}
+        onScheduleAppointment={handleOpenQuickReminder}
       />
 
-      {/* 快速设置随访提醒弹窗 */}
       <AppointmentModal
         visible={appointmentModalVisible}
         initialData={editingAppointment}
@@ -1498,7 +1280,6 @@ export const PatientListPage: React.FC = () => {
         }}
       />
 
-      {/* 体检报告文件存储路径与清理配置弹窗 */}
       <ReportStorageSettingModal
         visible={storageModalVisible}
         onClose={() => setStorageModalVisible(false)}

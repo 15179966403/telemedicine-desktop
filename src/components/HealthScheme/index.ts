@@ -8,6 +8,13 @@ export { AuditHealthSchemeModal } from './AuditHealthSchemeModal'
 export type { AuditHealthSchemeModalProps } from './AuditHealthSchemeModal'
 
 export {
+  renderSchemeAuditTag,
+  buildSchemeStorageParams,
+  downloadAndArchiveScheme,
+  openSchemeLocalFolder,
+} from './schemeHelpers'
+
+export {
   canDoctorOperateScheme,
   isGxzScheme,
   getTargetMetricLabel,

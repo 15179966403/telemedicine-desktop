@@ -308,6 +308,27 @@ export const useAIAgentStore = create<AIAgentState>((set, get) => ({
           let reasoning = ''
           const toolCallMap = new Map<number, { id: string; name: string; arguments: string }>()
           let hasResolved = false
+          let rafId: number | null = null
+
+          const flushStreamingState = () => {
+            if (rafId !== null) {
+              cancelAnimationFrame(rafId)
+              rafId = null
+            }
+            if (get().activeRequestId === reqId) {
+              set({ streamingContent: content, streamingReasoning: reasoning })
+            }
+          }
+
+          const scheduleStreamingFlush = () => {
+            if (rafId !== null) return
+            rafId = requestAnimationFrame(() => {
+              rafId = null
+              if (get().activeRequestId === reqId) {
+                set({ streamingContent: content, streamingReasoning: reasoning })
+              }
+            })
+          }
 
           const safeResolve = (data: {
             fullContent: string
@@ -317,6 +338,10 @@ export const useAIAgentStore = create<AIAgentState>((set, get) => ({
           }) => {
             if (!hasResolved) {
               hasResolved = true
+              if (rafId !== null) {
+                cancelAnimationFrame(rafId)
+                rafId = null
+              }
               resolve(data)
             }
           }
@@ -332,6 +357,7 @@ export const useAIAgentStore = create<AIAgentState>((set, get) => ({
               },
               (chunk) => {
                 if (chunk.error) {
+                  flushStreamingState()
                   safeResolve({
                     fullContent: content,
                     fullReasoning: reasoning,
@@ -341,14 +367,17 @@ export const useAIAgentStore = create<AIAgentState>((set, get) => ({
                   return
                 }
 
+                let dirty = false
                 if (chunk.delta_content) {
                   content += chunk.delta_content
-                  // 已经切到下一轮或被中止时，不再更新界面上的生成中气泡
-                  if (get().activeRequestId === reqId) set({ streamingContent: content })
+                  dirty = true
                 }
                 if (chunk.delta_reasoning) {
                   reasoning += chunk.delta_reasoning
-                  if (get().activeRequestId === reqId) set({ streamingReasoning: reasoning })
+                  dirty = true
+                }
+                if (dirty && !chunk.done) {
+                  scheduleStreamingFlush()
                 }
                 if (chunk.tool_calls && Array.isArray(chunk.tool_calls)) {
                   for (const tc of chunk.tool_calls) {
@@ -362,6 +391,7 @@ export const useAIAgentStore = create<AIAgentState>((set, get) => ({
                 }
 
                 if (chunk.done) {
+                  flushStreamingState()
                   const calls = Array.from(toolCallMap.values()).filter((c) => !!c.name)
                   safeResolve({
                     fullContent: content,

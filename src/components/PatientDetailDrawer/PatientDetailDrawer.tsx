@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, Suspense, lazy } from 'react'
 import {
   Drawer,
   Descriptions,
@@ -42,11 +42,24 @@ import {
   DeleteOutlined,
   ScanOutlined,
 } from '@ant-design/icons'
-import type { CustomerRecord, Patient, MedicalReport, QuestionnaireRecord, HealthSchemeRecord, ReportAiRecord } from '@/types'
+import type {
+  CustomerRecord,
+  Patient,
+  MedicalReport,
+  QuestionnaireRecord,
+  HealthSchemeRecord,
+  ReportAiRecord,
+} from '@/types'
 import { PatientService } from '@/services/patientService'
 import { aiService } from '@/services/ai/aiService'
 import { CustomerMemoPanel } from '@/components/CustomerMemoPanel'
-import { ReportFileService, ReportStatusResult, SchemeStatusResult, DictService, type DictItem } from '@/services'
+import {
+  ReportFileService,
+  ReportStatusResult,
+  SchemeStatusResult,
+  DictService,
+  type DictItem,
+} from '@/services'
 import { UploadMedicalReportModal } from '@/components/UploadMedicalReportModal'
 import { MedicalReportPreviewModal } from '@/components/MedicalReportPreviewModal'
 import { ReportStorageSettingModal } from '@/components/ReportStorageSettingModal'
@@ -55,21 +68,38 @@ import {
   AuditHealthSchemeModal,
   EditHealthSchemeModal,
   HealthSchemePreviewModal,
+  buildSchemeStorageParams,
   canDoctorOperateScheme,
+  downloadAndArchiveScheme,
+  openSchemeLocalFolder,
+  renderSchemeAuditTag,
 } from '@/components/HealthScheme'
-import { ReportAnalysisDrawer } from '@/components/AIAgent/ReportAnalysisDrawer'
 import { SystemSettingsModal } from '@/components/AIAgent/SystemSettingsModal'
 import { resolveCustomerDisplayName } from '@/components/AppointmentModal/AppointmentModal'
 import { API_BASE_URL } from '@/utils/constants'
-import {
-  downloadFile,
-  buildHealthSchemeFileName,
-  normalizeReportFileUrls,
-  resolveRemoteFileUrl,
-} from '@/utils/helpers'
+import { normalizeReportFileUrls, resolveRemoteFileUrl } from '@/utils/helpers'
+
+const LazyReportAnalysisDrawer = lazy(() =>
+  import('@/components/AIAgent/ReportAnalysisDrawer').then(m => ({
+    default: m.ReportAnalysisDrawer,
+  }))
+)
 
 const resolveReportAttachmentUrls = (fileUrls: unknown): string[] =>
   normalizeReportFileUrls(fileUrls).map(url => resolveRemoteFileUrl(url, API_BASE_URL))
+
+function buildReportStatusQuery(record: MedicalReport, cust: CustomerRecord, reportId: string | number) {
+  return {
+    customerId: cust.id ?? cust.customerId ?? '',
+    customerName: cust.customerName || '未命名',
+    mobile: cust.mobile || '',
+    reportId,
+    reportDate: record.reportTime || record.uploadTime || record.createTime,
+    medicalOrg: record.medicalOrg,
+    fileUrls: resolveReportAttachmentUrls(record.fileUrls),
+    remoteUpdateTime: record.updateTime || record.uploadTime || record.createTime,
+  }
+}
 
 const { Title, Text } = Typography
 
@@ -102,17 +132,12 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
   const [selectedReportForPreview, setSelectedReportForPreview] = useState<MedicalReport | null>(null)
   const [reportAiDrawerVisible, setReportAiDrawerVisible] = useState(false)
   const [selectedReportIdForAi, setSelectedReportIdForAi] = useState<string | number | null>(null)
-  const [selectedReportIdsForMultiAi, setSelectedReportIdsForMultiAi] = useState<
-    Array<string | number>
-  >([])
-  const [reportAiDrawerInitialMode, setReportAiDrawerInitialMode] = useState<'single' | 'multi'>(
-    'single'
-  )
+  const [selectedReportIdsForMultiAi, setSelectedReportIdsForMultiAi] = useState<Array<string | number>>([])
+  const [reportAiDrawerInitialMode, setReportAiDrawerInitialMode] = useState<'single' | 'multi'>('single')
   const [selectedReportRowKeys, setSelectedReportRowKeys] = useState<React.Key[]>([])
   const [reportAiSummaryMap, setReportAiSummaryMap] = useState<Record<string, ReportAiRecord>>({})
   const [aiSettingsVisible, setAiSettingsVisible] = useState(false)
 
-  // 健康生活问卷状态
   const [questionnaires, setQuestionnaires] = useState<QuestionnaireRecord[]>([])
   const [questionnairesLoading, setQuestionnairesLoading] = useState(false)
   const [questionnaireStatusFilter, setQuestionnaireStatusFilter] = useState<string>('all')
@@ -120,7 +145,6 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
   const [questionnaireModalVisible, setQuestionnaireModalVisible] = useState(false)
   const [exportingQuestionnaireId, setExportingQuestionnaireId] = useState<string | number | null>(null)
 
-  // 健管方案状态
   const [schemes, setSchemes] = useState<HealthSchemeRecord[]>([])
   const [schemesLoading, setSchemesLoading] = useState(false)
   const [selectedSchemeForPreview, setSelectedSchemeForPreview] = useState<HealthSchemeRecord | null>(null)
@@ -134,16 +158,11 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
   const [schemeStatusMap, setSchemeStatusMap] = useState<Record<string, SchemeStatusResult>>({})
   const [schemeServiceDict, setSchemeServiceDict] = useState<DictItem[]>([])
 
-  // 加载服务类型字典
   useEffect(() => {
     DictService.getInstance()
       .getDicts('service_type')
-      .then(res => {
-        setSchemeServiceDict(res || [])
-      })
-      .catch(err => {
-        console.warn('Load service_type dict failed:', err)
-      })
+      .then(res => setSchemeServiceDict(res || []))
+      .catch(() => {})
   }, [])
 
   const getSchemeServiceTypeName = (val?: string | number) => {
@@ -152,7 +171,6 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
     return matched ? matched.dictLabel : String(val)
   }
 
-  // 融合客户数据源
   const activeCustomer: CustomerRecord | null =
     customer ||
     (patient
@@ -175,118 +193,76 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
 
   const reportFileService = ReportFileService.getInstance()
 
-  // 批量检查体检报告本地存储与更新状态
   const checkReportsStatus = async (reportList: MedicalReport[], cust: CustomerRecord) => {
-    if (!reportList || reportList.length === 0) return
+    if (!reportList?.length) return
     const newMap: Record<string, ReportStatusResult> = {}
     await Promise.allSettled(
       reportList.map(async r => {
         const rawId = r.reportId ?? r.id
         if (!rawId) return
-        const key = String(rawId)
         try {
-          const st = await reportFileService.checkReportStatus({
-            customerId: cust.id ?? cust.customerId ?? '',
-            customerName: cust.customerName || '未命名',
-            mobile: cust.mobile || '',
-            reportId: rawId,
-            reportDate: r.reportTime || r.uploadTime || r.createTime,
-            medicalOrg: r.medicalOrg,
-            fileUrls: resolveReportAttachmentUrls(r.fileUrls),
-            remoteUpdateTime: r.updateTime || r.uploadTime || r.createTime,
-          })
-          newMap[key] = st
-        } catch (e) {
-          console.warn('Check report file status failed for reportId:', rawId, e)
+          newMap[String(rawId)] = await reportFileService.checkReportStatus(
+            buildReportStatusQuery(r, cust, rawId)
+          )
+        } catch {
+          // ignore
         }
       })
     )
     setReportStatusMap(prev => ({ ...prev, ...newMap }))
   }
 
-  // 加载该客户在本地缓存的报告 AI 识别与解读状态
   const loadReportAiSummaries = async (custId?: string | number | null) => {
     if (custId == null || custId === '') return
     try {
       const list = await aiService.listReportAiSummaries(String(custId))
       const map: Record<string, ReportAiRecord> = {}
-      for (const rec of list) {
-        map[rec.report_id] = rec
-      }
+      for (const rec of list) map[rec.report_id] = rec
       setReportAiSummaryMap(map)
-    } catch (err) {
-      console.warn('Load report AI summaries failed:', err)
+    } catch {
+      // ignore
     }
   }
 
-  // 当抽屉打开时加载档案详情及体检报告列表（对接后台 /admin/peCustomer/reportPageList）
+  const loadCustomerSubResources = async (targetCust: CustomerRecord, archiveId?: string | number) => {
+    fetchCustomerQuestionnairesData(targetCust)
+    fetchCustomerHealthSchemesData(targetCust)
+    if (archiveId == null || archiveId === '') {
+      setReports([])
+      return
+    }
+    setReportsLoading(true)
+    try {
+      const reportList = await PatientService.getInstance().fetchCustomerReports(archiveId)
+      setReports(reportList || [])
+      loadReportAiSummaries(archiveId)
+      if (reportList?.length) checkReportsStatus(reportList, targetCust)
+    } catch {
+      setReports([])
+    } finally {
+      setReportsLoading(false)
+    }
+  }
+
   useEffect(() => {
     if (visible && activeCustomer) {
       setLoading(true)
-      const patientService = PatientService.getInstance()
-
-      // 先拉取客户主档案，确保获取真实的“系统档案编号”(customer.id)
-      patientService
+      PatientService.getInstance()
         .fetchCustomerProfile({
           id: activeCustomer.id,
           customerId: activeCustomer.customerId,
           mobile: activeCustomer.mobile,
         })
-        .then(async profileRes => {
+        .then(profileRes => {
           const loadedCust = profileRes.customer || activeCustomer
           setProfileData(loadedCust)
-
-          // 并行加载客户健康生活问卷与健管方案
-          fetchCustomerQuestionnairesData(loadedCust)
-          fetchCustomerHealthSchemesData(loadedCust)
-
-          // 核心修正：/admin/peCustomer/reportPageList 接口的请求参数 customerId
-          // 必须使用“健康档案详情”板块中的“系统档案编号”（即 loadedCust.id 原始格式）
-          const systemArchiveId = loadedCust.id ?? activeCustomer.id
-          if (systemArchiveId != null && systemArchiveId !== '') {
-            setReportsLoading(true)
-            try {
-              const reportList = await patientService.fetchCustomerReports(systemArchiveId)
-              setReports(reportList || [])
-              loadReportAiSummaries(systemArchiveId)
-              if (reportList && reportList.length > 0) {
-                checkReportsStatus(reportList, loadedCust)
-              }
-            } catch (err) {
-              console.warn('Load customer reports failed:', err)
-              setReports([])
-            } finally {
-              setReportsLoading(false)
-            }
-          } else {
-            setReports([])
-          }
+          return loadCustomerSubResources(loadedCust, loadedCust.id ?? activeCustomer.id)
         })
-        .catch(async err => {
-          console.warn('Load customer profile failed, using local activeCustomer:', err)
+        .catch(() => {
           setProfileData(activeCustomer)
-          fetchCustomerQuestionnairesData(activeCustomer)
-          fetchCustomerHealthSchemesData(activeCustomer)
-          const fallbackArchiveId = activeCustomer.id
-          if (fallbackArchiveId != null && fallbackArchiveId !== '') {
-            setReportsLoading(true)
-            try {
-              const reportList = await patientService.fetchCustomerReports(fallbackArchiveId)
-              setReports(reportList || [])
-              loadReportAiSummaries(fallbackArchiveId)
-              if (reportList && reportList.length > 0) {
-                checkReportsStatus(reportList, activeCustomer)
-              }
-            } catch {
-              setReports([])
-            } finally {
-              setReportsLoading(false)
-            }
-          }
+          return loadCustomerSubResources(activeCustomer, activeCustomer.id)
         })
-        .finally(() => {
-          setLoading(false)
-        })
+        .finally(() => setLoading(false))
     } else {
       setProfileData(null)
       setReports([])
@@ -316,56 +292,29 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
     }
   }, [visible, activeCustomer?.id, activeCustomer?.customerId, activeCustomer?.mobile])
 
-  // 获取该客户的健康生活问卷列表
   const fetchCustomerQuestionnairesData = async (
     targetCustomer?: CustomerRecord | null,
     statusFilter?: string
   ) => {
     const cust = targetCustomer || profileData || activeCustomer
     if (!cust) return
-
     try {
       setQuestionnairesLoading(true)
-      const params: any = {}
-      if (cust.mobile) {
-        params.mobile = cust.mobile
-      }
-      if (cust.customerName) {
-        params.userName = cust.customerName
-      }
-      if (cust.customerId) {
-        params.customerId = cust.customerId
-      }
-
+      const params: Record<string, any> = {}
+      if (cust.mobile) params.mobile = cust.mobile
+      if (cust.customerName) params.userName = cust.customerName
+      if (cust.customerId) params.customerId = cust.customerId
       const activeStatus = statusFilter !== undefined ? statusFilter : questionnaireStatusFilter
-      if (activeStatus && activeStatus !== 'all') {
-        params.completionStatus = activeStatus
-      }
-
+      if (activeStatus && activeStatus !== 'all') params.completionStatus = activeStatus
       const res = await PatientService.getInstance().fetchCustomerQuestionnaires(params)
       setQuestionnaires(res.rows || [])
-    } catch (err) {
-      console.warn('fetchCustomerQuestionnairesData error:', err)
+    } catch {
       setQuestionnaires([])
     } finally {
       setQuestionnairesLoading(false)
     }
   }
 
-  // 刷新问卷列表
-  const handleRefreshQuestionnaires = () => {
-    const cust = profileData || activeCustomer
-    if (!cust) return
-    fetchCustomerQuestionnairesData(cust, questionnaireStatusFilter)
-      .then(() => {
-        message.success('健康生活问卷已刷新')
-      })
-      .catch(() => {
-        message.error('刷新问卷失败')
-      })
-  }
-
-  // 单行导出问卷 Excel
   const handleExportQuestionnaireRow = async (record: QuestionnaireRecord) => {
     try {
       setExportingQuestionnaireId(record.id)
@@ -373,8 +322,10 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
       const userName = record.userName || cust?.customerName || '客户'
       const qName = record.questionnaireName || record.alias || '健康生活问卷'
       const timeStr = record.createTime ? `_${record.createTime.replace(/[\s:-]/g, '')}` : ''
-      const defaultFileName = `${userName}_${qName}${timeStr}.xlsx`
-      await PatientService.getInstance().exportQuestionnaireExcel(record.id, defaultFileName)
+      await PatientService.getInstance().exportQuestionnaireExcel(
+        record.id,
+        `${userName}_${qName}${timeStr}.xlsx`
+      )
       message.success('问卷报告已导出')
     } catch (err) {
       message.error(`导出失败: ${err instanceof Error ? err.message : String(err)}`)
@@ -383,131 +334,70 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
     }
   }
 
-  // 批量检查健管方案本地存储状态
-  const checkSchemesStatus = async (
-    schemeList: HealthSchemeRecord[],
-    cust: CustomerRecord
-  ) => {
-    if (!schemeList || schemeList.length === 0) return
+  const checkSchemesStatus = async (schemeList: HealthSchemeRecord[], cust: CustomerRecord) => {
+    if (!schemeList?.length) return
     const newMap: Record<string, SchemeStatusResult> = {}
     await Promise.allSettled(
       schemeList.map(async s => {
         if (!s.id) return
-        const key = String(s.id)
-        const fileName = buildHealthSchemeFileName(s)
         try {
-          const st = await reportFileService.checkSchemeStatus({
-            customerId: cust.id ?? cust.customerId ?? '',
-            customerName: s.customerName || cust.customerName || '客户',
-            mobile: cust.mobile || s.mobile || '',
-            schemeId: s.id,
-            fileName,
-          })
-          newMap[key] = st
-        } catch (e) {
-          console.warn('Check scheme file status failed for schemeId:', s.id, e)
+          newMap[String(s.id)] = await reportFileService.checkSchemeStatus(
+            buildSchemeStorageParams(s, cust)
+          )
+        } catch {
+          // ignore
         }
       })
     )
     setSchemeStatusMap(prev => ({ ...prev, ...newMap }))
   }
 
-  // 获取该客户的健管方案列表
   const fetchCustomerHealthSchemesData = async (targetCustomer?: CustomerRecord | null) => {
     const cust = targetCustomer || profileData || activeCustomer
     if (!cust) return
-
     try {
       setSchemesLoading(true)
-      const params: any = {}
-      if (cust.mobile) {
-        params.mobile = cust.mobile
-      }
-      if (cust.customerName) {
-        params.customerName = cust.customerName
-      }
+      const params: Record<string, any> = {}
+      if (cust.mobile) params.mobile = cust.mobile
+      if (cust.customerName) params.customerName = cust.customerName
       const res = await PatientService.getInstance().fetchHealthSchemeList(params)
       const list = res.rows || []
       setSchemes(list)
-      if (list.length > 0) {
-        checkSchemesStatus(list, cust)
-      }
-    } catch (err) {
-      console.warn('fetchCustomerHealthSchemesData error:', err)
+      if (list.length > 0) checkSchemesStatus(list, cust)
+    } catch {
       setSchemes([])
     } finally {
       setSchemesLoading(false)
     }
   }
 
-  // 刷新健管方案
   const handleRefreshSchemes = () => {
     const cust = profileData || activeCustomer
-    if (!cust) return
-    fetchCustomerHealthSchemesData(cust).then(() => {
-      message.success('健管方案列表已刷新')
-    })
+    if (cust) fetchCustomerHealthSchemesData(cust).then(() => message.success('健管方案列表已刷新'))
   }
 
-  // 单行下载健管方案并归档至本地，并记录下载次数
+  const bumpSchemeDownload = (schemeId: string | number) => {
+    setSchemes(prev =>
+      prev.map(item =>
+        item.id === schemeId ? { ...item, doctorDownload: (item.doctorDownload || 0) + 1 } : item
+      )
+    )
+    const cust = profileData || activeCustomer
+    if (cust) checkSchemesStatus(schemes, cust)
+  }
+
   const handleDownloadSchemeRow = async (record: HealthSchemeRecord) => {
-    const pdfUrl = record.doctorFileUrl || record.fileUrl
-    if (!pdfUrl) {
+    if (!record.doctorFileUrl && !record.fileUrl) {
       message.warning('该方案暂无有效 PDF 附件')
       return
     }
     const cust = profileData || activeCustomer
     if (!cust) return
-
     try {
       setDownloadingSchemeId(record.id)
-      const fileName = buildHealthSchemeFileName(record)
-
-      // 1. 本地归档下载至客户专属目录下的“健管方案”子目录
-      let downloadedLocally = false
-      try {
-        const res = await reportFileService.downloadSchemeFile({
-          customerId: cust.id ?? cust.customerId ?? '',
-          customerName: record.customerName || cust.customerName || '客户',
-          mobile: cust.mobile || record.mobile || '',
-          schemeId: record.id,
-          fileUrl: pdfUrl,
-          fileName,
-        })
-        if (res.success) {
-          downloadedLocally = true
-        }
-      } catch (err) {
-        console.warn('Tauri 方案本地下载失败，降级浏览器下载:', err)
-      }
-
-      if (!downloadedLocally) {
-        downloadFile(pdfUrl, fileName)
-      }
-
-      // 2. 上报后台增加下载计数
-      if (record.id) {
-        await PatientService.getInstance().recordHealthSchemeDownload(record.id)
-        setSchemes(prev =>
-          prev.map(item =>
-            item.id === record.id
-              ? { ...item, doctorDownload: (item.doctorDownload || 0) + 1 }
-              : item
-          )
-        )
-      }
-
-      // 3. 刷新本地状态
-      await checkSchemesStatus(schemes, cust)
-
-      message.success({
-        content: (
-          <span>
-            <b>方案已保存至本地客户文件夹！</b> 已记录系统下载计数，您可直接将文件发给客户。
-          </span>
-        ),
-        duration: 3,
-      })
+      await downloadAndArchiveScheme(record, cust)
+      if (record.id) bumpSchemeDownload(record.id)
+      message.success('方案已保存至本地客户文件夹，并已记录系统下载计数！')
     } catch (err) {
       message.error(`下载失败: ${err instanceof Error ? err.message : String(err)}`)
     } finally {
@@ -515,50 +405,24 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
     }
   }
 
-  // 在 Windows 资源管理器中打开/定位健管方案文件夹
   const handleOpenSchemeFolder = async (record: HealthSchemeRecord) => {
     const cust = profileData || activeCustomer
     if (!cust) return
     const key = String(record.id)
-    let status = schemeStatusMap[key]
-
     try {
-      if (!status) {
-        const fileName = buildHealthSchemeFileName(record)
-        status = await reportFileService.checkSchemeStatus({
-          customerId: cust.id ?? cust.customerId ?? '',
-          customerName: record.customerName || cust.customerName || '客户',
-          mobile: cust.mobile || record.mobile || '',
-          schemeId: record.id,
-          fileName,
-        })
-        setSchemeStatusMap(prev => ({ ...prev, [key]: status }))
-      }
-
-      await reportFileService.openLocalFolder(
-        status.schemeDir,
-        status.exists ? status.localPath : undefined
-      )
+      const st = await openSchemeLocalFolder(record, cust, schemeStatusMap[key])
+      setSchemeStatusMap(prev => ({ ...prev, [key]: st }))
     } catch (err: any) {
       message.error(`定位方案文件夹失败: ${err?.message || err}`)
     }
   }
 
-  // 清除单份健管方案在电脑上的本地下载文件
   const handleCleanSingleScheme = async (record: HealthSchemeRecord) => {
     const cust = profileData || activeCustomer
     if (!cust) return
-
     setCleaningSchemeId(record.id)
     try {
-      const fileName = buildHealthSchemeFileName(record)
-      await reportFileService.cleanSingleSchemeFile({
-        customerId: cust.id ?? cust.customerId ?? '',
-        customerName: record.customerName || cust.customerName || '客户',
-        mobile: cust.mobile || record.mobile || '',
-        schemeId: record.id,
-        fileName,
-      })
+      await reportFileService.cleanSingleSchemeFile(buildSchemeStorageParams(record, cust))
       message.success('已清除该健管方案在本地电脑上的文件')
       checkSchemesStatus(schemes, cust)
     } catch (err: any) {
@@ -568,18 +432,14 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
     }
   }
 
-  // 单独刷新体检报告
   const handleRefreshReports = () => {
     const cust = profileData || activeCustomer
     if (!cust) return
-
-    // 核心修正：使用“健康档案详情”板块中的“系统档案编号”
     const systemArchiveId = cust.id ?? activeCustomer?.id
     if (systemArchiveId == null || systemArchiveId === '') {
       message.warning('当前客户缺少系统档案编号，无法获取体检报告')
       return
     }
-
     setReportsLoading(true)
     PatientService.getInstance()
       .fetchCustomerReports(systemArchiveId)
@@ -590,20 +450,24 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
         setSelectedReportIdsForMultiAi([])
         loadReportAiSummaries(systemArchiveId)
         message.success('体检报告列表已刷新')
-        if (list.length > 0) {
-          checkReportsStatus(list, cust)
-        }
+        if (list.length > 0) checkReportsStatus(list, cust)
       })
-      .catch(err => {
-        console.warn('Refresh reports failed:', err)
-        message.error('刷新报告列表失败')
-      })
-      .finally(() => {
-        setReportsLoading(false)
-      })
+      .catch(() => message.error('刷新报告列表失败'))
+      .finally(() => setReportsLoading(false))
   }
 
-  // 下载整份报告的所有附件并归档到本地
+  const refreshSingleReportStatus = async (
+    record: MedicalReport,
+    cust: CustomerRecord,
+    rawId: string | number
+  ) => {
+    const updated = await reportFileService.checkReportStatus(
+      buildReportStatusQuery(record, cust, rawId)
+    )
+    setReportStatusMap(prev => ({ ...prev, [String(rawId)]: updated }))
+    return updated
+  }
+
   const handleDownloadReport = async (record: MedicalReport) => {
     const cust = profileData || activeCustomer
     if (!cust) return
@@ -612,46 +476,22 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
       message.warning('缺少报告编号')
       return
     }
-    const urls = resolveReportAttachmentUrls(record.fileUrls)
-    if (urls.length === 0) {
+    const query = buildReportStatusQuery(record, cust, rawId)
+    if (query.fileUrls.length === 0) {
       message.info('该报告暂无源附件文件')
       return
     }
-
     setDownloadingReportId(rawId)
-    const key = String(rawId)
     try {
-      const resList = await reportFileService.downloadBatchFiles({
-        customerId: cust.id ?? cust.customerId ?? '',
-        customerName: cust.customerName || '未命名',
-        mobile: cust.mobile || '',
-        reportId: rawId,
-        reportDate: record.reportTime || record.uploadTime || record.createTime,
-        medicalOrg: record.medicalOrg,
-        fileUrls: urls,
-      })
-
+      const resList = await reportFileService.downloadBatchFiles(query)
       const successCount = resList.filter(r => r.success).length
-      const failedCount = resList.filter(r => !r.success).length
-
+      const failedCount = resList.length - successCount
       if (failedCount === 0) {
         message.success(`体检报告附件下载完成 (${successCount} 个文件已归档至电脑)`)
       } else {
         message.warning(`归档完成：成功 ${successCount} 个，失败 ${failedCount} 个`)
       }
-
-      // 重新检查状态并更新
-      const updatedStatus = await reportFileService.checkReportStatus({
-        customerId: cust.id ?? cust.customerId ?? '',
-        customerName: cust.customerName || '未命名',
-        mobile: cust.mobile || '',
-        reportId: rawId,
-        reportDate: record.reportTime || record.uploadTime || record.createTime,
-        medicalOrg: record.medicalOrg,
-        fileUrls: urls,
-        remoteUpdateTime: record.updateTime || record.uploadTime || record.createTime,
-      })
-      setReportStatusMap(prev => ({ ...prev, [key]: updatedStatus }))
+      await refreshSingleReportStatus(record, cust, rawId)
     } catch (err: any) {
       message.error(`报告归档失败: ${err?.message || err}`)
     } finally {
@@ -659,7 +499,6 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
     }
   }
 
-  // 打开指定报告的本地目录
   const handleOpenReportFolder = async (record: MedicalReport) => {
     const cust = profileData || activeCustomer
     if (!cust) return
@@ -668,31 +507,16 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
       message.warning('缺少报告编号')
       return
     }
-    const key = String(rawId)
-    let status = reportStatusMap[key]
-
     try {
-      if (!status || !status.reportDir) {
-        status = await reportFileService.checkReportStatus({
-          customerId: cust.id ?? cust.customerId ?? '',
-          customerName: cust.customerName || '未命名',
-          mobile: cust.mobile || '',
-          reportId: rawId,
-          reportDate: record.reportTime || record.uploadTime || record.createTime,
-          medicalOrg: record.medicalOrg,
-          fileUrls: resolveReportAttachmentUrls(record.fileUrls),
-          remoteUpdateTime: record.updateTime || record.uploadTime || record.createTime,
-        })
-        setReportStatusMap(prev => ({ ...prev, [key]: status }))
-      }
-
+      const cached = reportStatusMap[String(rawId)]
+      const status =
+        cached?.reportDir ? cached : await refreshSingleReportStatus(record, cust, rawId)
       await reportFileService.openLocalFolder(status.reportDir)
     } catch (err: any) {
       message.error(`打开本地目录失败: ${err?.message || err}`)
     }
   }
 
-  // 打开该客户专属的报告归档根目录
   const handleOpenCustomerFolder = async () => {
     const cust = profileData || activeCustomer
     if (!cust) return
@@ -704,45 +528,22 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
         reportId: '__customer_root__',
         fileUrls: [],
       })
-      const custDir = dummyStatus.reportDir.replace(/[\\/][^\\/]+$/, '')
-      await reportFileService.openLocalFolder(custDir)
+      await reportFileService.openLocalFolder(dummyStatus.reportDir.replace(/[\\/][^\\/]+$/, ''))
     } catch (err: any) {
       message.error(`打开客户报告目录失败: ${err?.message || err}`)
     }
   }
 
-  // 清除单份体检报告在电脑上的本地下载文件
   const handleCleanSingleReport = async (record: MedicalReport) => {
     const cust = profileData || activeCustomer
     if (!cust) return
     const rawId = record.reportId ?? record.id
     if (!rawId) return
-    const key = String(rawId)
-
     setCleaningReportId(rawId)
     try {
-      await reportFileService.cleanSingleReportFiles({
-        customerId: cust.id ?? cust.customerId ?? '',
-        customerName: cust.customerName || '未命名',
-        mobile: cust.mobile || '',
-        reportId: rawId,
-        reportDate: record.reportTime || record.uploadTime || record.createTime,
-        medicalOrg: record.medicalOrg,
-        fileUrls: resolveReportAttachmentUrls(record.fileUrls),
-      })
+      await reportFileService.cleanSingleReportFiles(buildReportStatusQuery(record, cust, rawId))
       message.success('已删除该份报告在电脑上的本地文件')
-      // 刷新本地状态
-      const updatedStatus = await reportFileService.checkReportStatus({
-        customerId: cust.id ?? cust.customerId ?? '',
-        customerName: cust.customerName || '未命名',
-        mobile: cust.mobile || '',
-        reportId: rawId,
-        reportDate: record.reportTime || record.uploadTime || record.createTime,
-        medicalOrg: record.medicalOrg,
-        fileUrls: resolveReportAttachmentUrls(record.fileUrls),
-        remoteUpdateTime: record.updateTime || record.uploadTime || record.createTime,
-      })
-      setReportStatusMap(prev => ({ ...prev, [key]: updatedStatus }))
+      await refreshSingleReportStatus(record, cust, rawId)
     } catch (err: any) {
       message.error(`清理本地报告失败: ${err?.message || err}`)
     } finally {
@@ -750,7 +551,6 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
     }
   }
 
-  // 清除当前客户名下的所有已下载本地报告文件
   const handleCleanCustomerReports = async () => {
     const cust = profileData || activeCustomer
     if (!cust) return
@@ -762,13 +562,8 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
         cust.id ?? cust.customerId ?? ''
       )
       message.success('已彻底清理该客户在本地电脑上的所有档案文件（含体检报告与健管方案）')
-      // 重新检查所有报告与方案状态
-      if (reports.length > 0) {
-        checkReportsStatus(reports, cust)
-      }
-      if (schemes.length > 0) {
-        checkSchemesStatus(schemes, cust)
-      }
+      if (reports.length > 0) checkReportsStatus(reports, cust)
+      if (schemes.length > 0) checkSchemesStatus(schemes, cust)
     } catch (err: any) {
       message.error(`清理客户本地文件失败: ${err?.message || err}`)
     } finally {
@@ -776,10 +571,8 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
     }
   }
 
-  // 打开体检报告安全在线预览
   const handleOpenReportPreview = (record: MedicalReport) => {
-    const urls = resolveReportAttachmentUrls(record.fileUrls)
-    if (urls.length === 0) {
+    if (resolveReportAttachmentUrls(record.fileUrls).length === 0) {
       message.info('该报告暂无源附件文件')
       return
     }
@@ -787,28 +580,23 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
     setReportPreviewVisible(true)
   }
 
-  if (!activeCustomer && !profileData) {
-    return null
-  }
+  if (!activeCustomer && !profileData) return null
 
   const current = profileData || activeCustomer!
-
-  const abTags = current.abTag
-    ? current.abTag.split(',').filter(Boolean)
-    : []
-  const diTags = current.diTag
-    ? current.diTag.split(',').filter(Boolean)
-    : []
-  const chTags = current.chTag
-    ? current.chTag.split(',').filter(Boolean)
-    : []
-
+  const splitTags = (raw?: string) => (raw ? raw.split(',').filter(Boolean) : [])
+  const abTags = splitTags(current.abTag)
+  const diTags = splitTags(current.diTag)
+  const chTags = splitTags(current.chTag)
   const genderText =
     current.gender === 1 || current.gender === '1'
       ? '男'
       : current.gender === 2 || current.gender === '2'
         ? '女'
         : '未知'
+
+  const previewRepStatus = selectedReportForPreview
+    ? reportStatusMap[String(selectedReportForPreview.reportId ?? selectedReportForPreview.id)] || null
+    : null
 
   return (
     <Drawer
@@ -821,13 +609,7 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
       extra={
         <Space>
           {onScheduleAppointment && (
-            <Button
-              type="primary"
-              icon={<BellOutlined />}
-              onClick={() => {
-                onScheduleAppointment(current)
-              }}
-            >
+            <Button type="primary" icon={<BellOutlined />} onClick={() => onScheduleAppointment(current)}>
               快速设置提醒
             </Button>
           )}
@@ -836,7 +618,6 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
       }
     >
       <Spin spinning={loading}>
-        {/* 顶部客户名片 */}
         <Card
           bordered={false}
           style={{
@@ -900,7 +681,6 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
 
           <Divider style={{ margin: '14px 0 10px 0' }} />
 
-          {/* 异常指标与慢病预警 */}
           <div>
             <Text strong style={{ fontSize: 13, marginRight: 8 }}>
               健康异常标识：
@@ -929,7 +709,6 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
           </div>
         </Card>
 
-        {/* 专属服务团队卡片 */}
         <Card
           size="small"
           title={
@@ -946,19 +725,12 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                 {current.ownerPhysicianName || '暂未分配'}
               </Text>
             </Descriptions.Item>
-            <Descriptions.Item label="专属健管师">
-              {current.ownerCsName || '暂未分配'}
-            </Descriptions.Item>
-            <Descriptions.Item label="健康管家/护士">
-              {current.ownerNurseName || '暂未分配'}
-            </Descriptions.Item>
-            <Descriptions.Item label="专属营养师">
-              {current.ownerDietitianName || '暂未分配'}
-            </Descriptions.Item>
+            <Descriptions.Item label="专属健管师">{current.ownerCsName || '暂未分配'}</Descriptions.Item>
+            <Descriptions.Item label="健康管家/护士">{current.ownerNurseName || '暂未分配'}</Descriptions.Item>
+            <Descriptions.Item label="专属营养师">{current.ownerDietitianName || '暂未分配'}</Descriptions.Item>
           </Descriptions>
         </Card>
 
-        {/* 档案核心功能 Tabs */}
         <Tabs
           defaultActiveKey="profile"
           items={[
@@ -968,23 +740,15 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
               children: (
                 <Card size="small" bordered={false}>
                   <Descriptions column={1} size="small" bordered>
-                    <Descriptions.Item label="过敏史">
-                      {current.allergyHistory || '无过敏记录'}
-                    </Descriptions.Item>
-                    <Descriptions.Item label="既往病史">
-                      {current.pastHistory || '无重大既往病史'}
-                    </Descriptions.Item>
-                    <Descriptions.Item label="家族病史">
-                      {current.familyHistory || '无家族病史记录'}
-                    </Descriptions.Item>
+                    <Descriptions.Item label="过敏史">{current.allergyHistory || '无过敏记录'}</Descriptions.Item>
+                    <Descriptions.Item label="既往病史">{current.pastHistory || '无重大既往病史'}</Descriptions.Item>
+                    <Descriptions.Item label="家族病史">{current.familyHistory || '无家族病史记录'}</Descriptions.Item>
                     <Descriptions.Item label="体检报告上传状态">
                       <Tag color={current.hasReport === 1 ? 'green' : 'default'}>
                         {current.hasReport === 1 ? '已上传报告' : '未上传'}
                       </Tag>
                     </Descriptions.Item>
-                    <Descriptions.Item label="建档时间">
-                      {current.createTime || '无建档时间'}
-                    </Descriptions.Item>
+                    <Descriptions.Item label="建档时间">{current.createTime || '无建档时间'}</Descriptions.Item>
                     <Descriptions.Item label="系统档案编号">
                       {String(current.id ?? current.customerId ?? '-')}
                     </Descriptions.Item>
@@ -1060,18 +824,10 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                             : '多份联合解读'}
                         </Button>
                       </Tooltip>
-                      <Button
-                        size="small"
-                        icon={<FolderOpenOutlined />}
-                        onClick={handleOpenCustomerFolder}
-                      >
+                      <Button size="small" icon={<FolderOpenOutlined />} onClick={handleOpenCustomerFolder}>
                         打开客户报告目录
                       </Button>
-                      <Button
-                        size="small"
-                        icon={<SettingOutlined />}
-                        onClick={() => setStorageModalVisible(true)}
-                      >
+                      <Button size="small" icon={<SettingOutlined />} onClick={() => setStorageModalVisible(true)}>
                         存储与清理设置
                       </Button>
                       <Popconfirm
@@ -1114,12 +870,13 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                               {record.reportName || text || record.id || '-'}
                             </Text>
                             {record.reportName && (text || record.id) && (
-                              <div style={{ fontSize: 11, color: '#888' }}>
-                                ID: {text || record.id}
-                              </div>
+                              <div style={{ fontSize: 11, color: '#888' }}>ID: {text || record.id}</div>
                             )}
                             {record.anyiHealth && (
-                              <Tag color="warning" style={{ marginTop: 2, transform: 'scale(0.85)', transformOrigin: 'left center' }}>
+                              <Tag
+                                color="warning"
+                                style={{ marginTop: 2, transform: 'scale(0.85)', transformOrigin: 'left center' }}
+                              >
                                 安颐健康
                               </Tag>
                             )}
@@ -1161,14 +918,11 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                         width: 110,
                         render: (_: any, record: MedicalReport) => {
                           const urls = resolveReportAttachmentUrls(record.fileUrls)
-                          if (urls.length === 0) {
-                            return <Tag color="default">无附件</Tag>
-                          }
-                          const hasPdf = urls.some(u => u.toLowerCase().includes('.pdf'))
+                          if (urls.length === 0) return <Tag color="default">无附件</Tag>
                           return (
                             <Space direction="vertical" size={2}>
                               <Tag color="geekblue">{urls.length} 份原件</Tag>
-                              {hasPdf && (
+                              {urls.some(u => u.toLowerCase().includes('.pdf')) && (
                                 <Text type="secondary" style={{ fontSize: 11 }}>
                                   含 PDF 格式
                                 </Text>
@@ -1183,21 +937,18 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                         width: 130,
                         render: (_: any, record: MedicalReport) => {
                           const repId = record.reportId ?? record.id
-                          const isDownloading = downloadingReportId === repId
-                          if (isDownloading) {
-                            return <Tag icon={<SyncOutlined spin />} color="processing">同步下载中...</Tag>
+                          if (downloadingReportId === repId) {
+                            return (
+                              <Tag icon={<SyncOutlined spin />} color="processing">
+                                同步下载中...
+                              </Tag>
+                            )
                           }
                           const status = reportStatusMap[String(repId)]
-                          if (!status) {
-                            return <Text type="secondary" style={{ fontSize: 12 }}>检测中...</Text>
-                          }
+                          if (!status) return <Text type="secondary" style={{ fontSize: 12 }}>检测中...</Text>
                           const total = status.files?.length || 0
                           const localCount = status.files?.filter(f => f.exists).length || 0
-
-                          if (total === 0) {
-                            return <Tag color="default">无附件</Tag>
-                          }
-
+                          if (total === 0) return <Tag color="default">无附件</Tag>
                           if (status.hasUpdates) {
                             return (
                               <Tooltip title="云端有较新报告或文件更新，建议重新同步">
@@ -1207,8 +958,7 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                               </Tooltip>
                             )
                           }
-
-                          if (status.allDownloaded || (total > 0 && localCount === total)) {
+                          if (status.allDownloaded || localCount === total) {
                             return (
                               <Tooltip title={`本地已归档 (${localCount}/${total})，存放于: ${status.reportDir}`}>
                                 <Tag icon={<CheckCircleOutlined />} color="success">
@@ -1217,7 +967,6 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                               </Tooltip>
                             )
                           }
-
                           if (localCount > 0) {
                             return (
                               <Tooltip title={`部分文件已下载 (${localCount}/${total})`}>
@@ -1227,7 +976,6 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                               </Tooltip>
                             )
                           }
-
                           return <Tag color="default">未下载到本地</Tag>
                         },
                       },
@@ -1253,7 +1001,6 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                           const status = reportStatusMap[String(repId)]
                           const aiSummary = repId != null ? reportAiSummaryMap[String(repId)] : undefined
                           const hasAiInterpretation = Boolean(aiSummary?.interpretation_text?.trim())
-                          const isDownloading = downloadingReportId === repId
                           const isReady = status?.allDownloaded
                           const hasLocalFiles = isReady || (status?.files?.some(f => f.exists) ?? false)
 
@@ -1285,7 +1032,6 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                                   {hasAiInterpretation ? '已解读' : 'AI 解读'}
                                 </Button>
                               </Tooltip>
-
                               <Button
                                 type="primary"
                                 size="small"
@@ -1295,14 +1041,13 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                               >
                                 安全阅览
                               </Button>
-
                               {fileCount > 0 && (
                                 <Tooltip title={isReady ? '重新下载所有附件至电脑' : '一键归档所有附件至本地电脑'}>
                                   <Button
                                     type="link"
                                     size="small"
                                     icon={status?.hasUpdates ? <SyncOutlined /> : <DownloadOutlined />}
-                                    loading={isDownloading}
+                                    loading={downloadingReportId === repId}
                                     style={status?.hasUpdates ? { color: '#fa8c16' } : undefined}
                                     onClick={() => handleDownloadReport(record)}
                                   >
@@ -1310,7 +1055,6 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                                   </Button>
                                 </Tooltip>
                               )}
-
                               <Tooltip title="在 Windows 资源管理器中打开报告文件夹">
                                 <Button
                                   type="link"
@@ -1321,7 +1065,6 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                                   定位
                                 </Button>
                               </Tooltip>
-
                               {hasLocalFiles && (
                                 <Popconfirm
                                   title="确定删除此份报告的本地电脑文件？"
@@ -1356,7 +1099,7 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                         setSelectedReportIdsForMultiAi(
                           selectedRows
                             .map(r => r.reportId ?? r.id)
-                            .filter((id): id is string | number => id !== undefined && id !== null && id !== '')
+                            .filter((id): id is string | number => id != null && id !== '')
                         )
                       },
                       getCheckboxProps: record => ({
@@ -1433,7 +1176,14 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                         size="small"
                         icon={<ReloadOutlined />}
                         loading={questionnairesLoading}
-                        onClick={handleRefreshQuestionnaires}
+                        onClick={() => {
+                          const cust = profileData || activeCustomer
+                          if (cust) {
+                            fetchCustomerQuestionnairesData(cust, questionnaireStatusFilter)
+                              .then(() => message.success('健康生活问卷已刷新'))
+                              .catch(() => message.error('刷新问卷失败'))
+                          }
+                        }}
                       >
                         刷新问卷
                       </Button>
@@ -1511,7 +1261,6 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                         render: (_: any, record: QuestionnaireRecord) => {
                           const isDone =
                             record.completionStatus === 2 || record.completionStatus === '2'
-                          const isExp = exportingQuestionnaireId === record.id
                           return (
                             <Space size="small">
                               <Button
@@ -1530,7 +1279,7 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                                   type="link"
                                   size="small"
                                   style={{ padding: 0 }}
-                                  loading={isExp}
+                                  loading={exportingQuestionnaireId === record.id}
                                   onClick={() => handleExportQuestionnaireRow(record)}
                                 >
                                   导出
@@ -1577,18 +1326,10 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                       三师健管系统自动排版生成的定制化干预方案，支持即时预览、在线修改重新生成与下载发微信
                     </Text>
                     <Space size="small">
-                      <Button
-                        size="small"
-                        icon={<FolderOpenOutlined />}
-                        onClick={handleOpenCustomerFolder}
-                      >
+                      <Button size="small" icon={<FolderOpenOutlined />} onClick={handleOpenCustomerFolder}>
                         客户档案目录
                       </Button>
-                      <Button
-                        size="small"
-                        icon={<SettingOutlined />}
-                        onClick={() => setStorageModalVisible(true)}
-                      >
+                      <Button size="small" icon={<SettingOutlined />} onClick={() => setStorageModalVisible(true)}>
                         存储设置
                       </Button>
                       <Button
@@ -1636,24 +1377,7 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                         dataIndex: 'auditStatus',
                         key: 'auditStatus',
                         width: 105,
-                        render: (status: number) => {
-                          switch (status) {
-                            case 0:
-                              return <Tag color="default">待审核</Tag>
-                            case 1:
-                              return <Tag color="cyan">营养师通过</Tag>
-                            case 2:
-                              return <Tag color="error">营养师驳回</Tag>
-                            case 3:
-                              return <Tag color="success">医师通过</Tag>
-                            case 4:
-                              return <Tag color="error">医师驳回</Tag>
-                            case 5:
-                              return <Tag color="warning">数据不全</Tag>
-                            default:
-                              return <Tag>方案已生成</Tag>
-                          }
-                        },
+                        render: (status: number) => renderSchemeAuditTag(status),
                       },
                       {
                         title: '审核医师',
@@ -1673,9 +1397,7 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                           <Badge
                             count={count || 0}
                             overflowCount={999}
-                            style={{
-                              backgroundColor: (count || 0) > 0 ? '#52c41a' : '#bfbfbf',
-                            }}
+                            style={{ backgroundColor: (count || 0) > 0 ? '#52c41a' : '#bfbfbf' }}
                           />
                         ),
                       },
@@ -1684,17 +1406,14 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                         key: 'localStatus',
                         width: 95,
                         align: 'center',
-                        render: (_: any, record: HealthSchemeRecord) => {
-                          const st = schemeStatusMap[String(record.id)]
-                          if (st?.exists) {
-                            return (
-                              <Tag color="success" icon={<CheckCircleOutlined />}>
-                                已就绪
-                              </Tag>
-                            )
-                          }
-                          return <Tag color="default">未下载</Tag>
-                        },
+                        render: (_: any, record: HealthSchemeRecord) =>
+                          schemeStatusMap[String(record.id)]?.exists ? (
+                            <Tag color="success" icon={<CheckCircleOutlined />}>
+                              已就绪
+                            </Tag>
+                          ) : (
+                            <Tag color="default">未下载</Tag>
+                          ),
                       },
                       {
                         title: '生成时间',
@@ -1709,12 +1428,8 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                         width: 235,
                         align: 'center',
                         render: (_: any, record: HealthSchemeRecord) => {
-                          const isDownloading = downloadingSchemeId === record.id
-                          const isRegenerating = record.async === 1
                           const allowDoctorAction = canDoctorOperateScheme(record.auditStatus)
-                          const st = schemeStatusMap[String(record.id)]
-                          const isReady = st?.exists
-
+                          const isReady = schemeStatusMap[String(record.id)]?.exists
                           return (
                             <Space size={2} wrap>
                               <Button
@@ -1744,7 +1459,7 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                                 <Button
                                   type="link"
                                   size="small"
-                                  disabled={isRegenerating}
+                                  disabled={record.async === 1}
                                   onClick={() => {
                                     setSelectedSchemeForEdit(record)
                                     setSchemeEditVisible(true)
@@ -1753,12 +1468,18 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
                                   修改
                                 </Button>
                               )}
-                              <Tooltip title={isReady ? '重新下载方案并保存至本地电脑' : '下载方案并归档至本地客户专属目录'}>
+                              <Tooltip
+                                title={
+                                  isReady
+                                    ? '重新下载方案并保存至本地电脑'
+                                    : '下载方案并归档至本地客户专属目录'
+                                }
+                              >
                                 <Button
                                   type="link"
                                   size="small"
                                   icon={<DownloadOutlined />}
-                                  loading={isDownloading}
+                                  loading={downloadingSchemeId === record.id}
                                   onClick={() => handleDownloadSchemeRow(record)}
                                 >
                                   {isReady ? '重下' : '下载发客户'}
@@ -1814,14 +1535,12 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
             {
               key: 'memo',
               label: '医生随访便签 (本地记事)',
-              // 文本与历史纸质记录照片都只保存在本机，见 CustomerMemoPanel
               children: <CustomerMemoPanel customer={current} />,
             },
           ]}
         />
       </Spin>
 
-      {/* 体检报告在线预览弹窗（超多附件横向平滑滚动切换、防拍摄动态水印、纯内存阅览） */}
       <MedicalReportPreviewModal
         visible={reportPreviewVisible}
         report={selectedReportForPreview}
@@ -1836,71 +1555,52 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
             message.error(`打开本地报告失败: ${err?.message || err}`)
           })
         }}
-        reportStatus={
-          selectedReportForPreview
-            ? reportStatusMap[
-                String(selectedReportForPreview.reportId ?? selectedReportForPreview.id)
-              ] || null
-            : null
-        }
+        reportStatus={previewRepStatus}
         isDownloading={Boolean(
           selectedReportForPreview &&
             downloadingReportId ===
               (selectedReportForPreview.reportId ?? selectedReportForPreview.id)
         )}
-        isLocallyDownloaded={Boolean(
-          selectedReportForPreview &&
-            reportStatusMap[
-              String(selectedReportForPreview.reportId ?? selectedReportForPreview.id)
-            ]?.allDownloaded
-        )}
+        isLocallyDownloaded={Boolean(previewRepStatus?.allDownloaded)}
       />
 
-      {/* 存储与本地文件清理设置弹窗 */}
       <ReportStorageSettingModal
         visible={storageModalVisible}
         onClose={() => setStorageModalVisible(false)}
         onCleaned={() => {
           const cust = profileData || activeCustomer
-          if (cust && reports.length > 0) {
-            checkReportsStatus(reports, cust)
-          }
+          if (cust && reports.length > 0) checkReportsStatus(reports, cust)
         }}
       />
 
-      {/* 上传体检报告弹窗 */}
       <UploadMedicalReportModal
         visible={uploadModalVisible}
         customer={profileData || activeCustomer}
         onClose={() => setUploadModalVisible(false)}
-        onSuccess={() => {
-          handleRefreshReports()
-        }}
+        onSuccess={handleRefreshReports}
       />
 
-      {/* 体检报告 AI 识别与解读抽屉 */}
-      <ReportAnalysisDrawer
-        visible={reportAiDrawerVisible}
-        onClose={() => {
-          setReportAiDrawerVisible(false)
-          const cust = profileData || activeCustomer
-          loadReportAiSummaries(cust?.id ?? cust?.customerId)
-        }}
-        customer={profileData || activeCustomer}
-        reports={reports}
-        initialReportId={selectedReportIdForAi}
-        initialReportIds={selectedReportIdsForMultiAi}
-        initialMode={reportAiDrawerInitialMode}
-        onOpenSettings={() => setAiSettingsVisible(true)}
-      />
+      {reportAiDrawerVisible && (
+        <Suspense fallback={null}>
+          <LazyReportAnalysisDrawer
+            visible={reportAiDrawerVisible}
+            onClose={() => {
+              setReportAiDrawerVisible(false)
+              const cust = profileData || activeCustomer
+              loadReportAiSummaries(cust?.id ?? cust?.customerId)
+            }}
+            customer={profileData || activeCustomer}
+            reports={reports}
+            initialReportId={selectedReportIdForAi}
+            initialReportIds={selectedReportIdsForMultiAi}
+            initialMode={reportAiDrawerInitialMode}
+            onOpenSettings={() => setAiSettingsVisible(true)}
+          />
+        </Suspense>
+      )}
 
-      {/* AI 接口设置弹窗（从档案抽屉直接进入报告解读时若未配 Key 可就地配置） */}
-      <SystemSettingsModal
-        visible={aiSettingsVisible}
-        onClose={() => setAiSettingsVisible(false)}
-      />
+      <SystemSettingsModal visible={aiSettingsVisible} onClose={() => setAiSettingsVisible(false)} />
 
-      {/* 健康生活问卷详情弹窗 */}
       <QuestionnaireDetailModal
         visible={questionnaireModalVisible}
         questionnaireId={selectedQuestionnaireId}
@@ -1910,7 +1610,6 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
         }}
       />
 
-      {/* 健管方案预览与下载弹窗 */}
       <HealthSchemePreviewModal
         visible={schemePreviewVisible}
         schemeRecord={selectedSchemeForPreview}
@@ -1924,22 +1623,9 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
           setSelectedSchemeForEdit(record)
           setSchemeEditVisible(true)
         }}
-        onDownloadSuccess={schemeId => {
-          setSchemes(prev =>
-            prev.map(item =>
-              item.id === schemeId
-                ? { ...item, doctorDownload: (item.doctorDownload || 0) + 1 }
-                : item
-            )
-          )
-          const cust = profileData || activeCustomer
-          if (cust) {
-            checkSchemesStatus(schemes, cust)
-          }
-        }}
+        onDownloadSuccess={bumpSchemeDownload}
       />
 
-      {/* 健管方案医师审核弹窗 */}
       <AuditHealthSchemeModal
         visible={schemeAuditVisible}
         schemeRecord={selectedSchemeForAudit}
@@ -1947,12 +1633,9 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
           setSchemeAuditVisible(false)
           setSelectedSchemeForAudit(null)
         }}
-        onSuccess={() => {
-          handleRefreshSchemes()
-        }}
+        onSuccess={handleRefreshSchemes}
       />
 
-      {/* 健管方案快速修改与重新生成弹窗（左右对比模式） */}
       <EditHealthSchemeModal
         visible={schemeEditVisible}
         schemeRecord={selectedSchemeForEdit}
@@ -1961,22 +1644,8 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
           setSchemeEditVisible(false)
           setSelectedSchemeForEdit(null)
         }}
-        onSuccess={() => {
-          handleRefreshSchemes()
-        }}
-        onDownloadSuccess={schemeId => {
-          setSchemes(prev =>
-            prev.map(item =>
-              item.id === schemeId
-                ? { ...item, doctorDownload: (item.doctorDownload || 0) + 1 }
-                : item
-            )
-          )
-          const cust = profileData || activeCustomer
-          if (cust) {
-            checkSchemesStatus(schemes, cust)
-          }
-        }}
+        onSuccess={handleRefreshSchemes}
+        onDownloadSuccess={bumpSchemeDownload}
       />
     </Drawer>
   )

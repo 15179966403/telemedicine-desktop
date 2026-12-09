@@ -108,7 +108,7 @@ export const LoginPage: React.FC = () => {
 
   // 短信验证码倒计时
   useEffect(() => {
-    let timer: NodeJS.Timeout
+    let timer: ReturnType<typeof setTimeout>
     if (countdown > 0) {
       timer = setTimeout(() => setCountdown(countdown - 1), 1000)
     }

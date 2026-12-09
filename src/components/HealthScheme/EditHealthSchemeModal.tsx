@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react'
+import React, { useState, useEffect, useMemo, useCallback } from 'react'
 import {
   Modal,
   Form,
@@ -73,6 +73,128 @@ export interface EditHealthSchemeModalProps {
   onDownloadSuccess?: (schemeId: string | number) => void
 }
 
+const COVER_BASE_FIELDS = [
+  { name: 'userName', label: '客户姓名', placeholder: '客户姓名' },
+  { name: 'age', label: '年龄', placeholder: '年龄' },
+  { name: 'gender', label: '性别', placeholder: '性别' },
+  { name: 'hcyNo', label: '健康档案编号', placeholder: '档案号' },
+] as const
+
+const LIFESTYLE_FIELDS = [
+  { span: 8, name: 'diet', label: '饮食习惯', placeholder: '如：高盐高油、不规律' },
+  { span: 8, name: 'motion', label: '运动习惯', placeholder: '如：极少运动、每周散步2次' },
+  { span: 8, name: 'smoke', label: '吸烟史', placeholder: '如：吸烟10年，每日半包' },
+  { span: 8, name: 'drink', label: '饮酒史', placeholder: '如：偶有应酬饮酒' },
+  { span: 8, name: 'sleep', label: '睡眠情况', placeholder: '如：入睡困难，睡眠6小时' },
+  { span: 8, name: 'socialize', label: '社交压力', placeholder: '如：工作节奏快，压力较大' },
+  { span: 12, name: 'allergyHistory', label: '过敏史', placeholder: '如：青霉素过敏、海鲜轻度过敏' },
+  { span: 12, name: 'medicalHistory', label: '疾病史', placeholder: '如：高血压病史3年，规律服药' },
+] as const
+
+const DIET_ADVICE_FIELDS = [
+  {
+    name: 'dietSuitable',
+    label: '饮食宜 (推荐摄入食物与营养配比)',
+    reqMsg: '请输入饮食宜内容',
+    maxLength: 133,
+    placeholder: '多摄入深绿色十字花科蔬菜、富含B族维生素食物、深海鱼类及全谷物...',
+  },
+  {
+    name: 'dietLimit',
+    label: '饮食限制吃 (需严格控量摄入)',
+    reqMsg: '请输入饮食限制吃内容',
+    maxLength: 80,
+    placeholder: '限制动物内脏、油炸食品、精制糖及高盐加工肉制品摄入...',
+  },
+  {
+    name: 'dietTaboo',
+    label: '饮食禁忌 (明确禁止或严重冲突)',
+    reqMsg: '请输入饮食禁忌内容',
+    maxLength: 88,
+    placeholder: '忌暴饮暴食、忌空腹大量饮酒、忌霉变或生冷不洁食物...',
+  },
+] as const
+
+const STAGE_FIELDS = [
+  {
+    name: 'firstStage',
+    label: '第一阶段 (启动期 / 1~30天)',
+    reqMsg: '请输入第一阶段内容',
+    maxLength: 300,
+    placeholder: '建立健康档案与企微专属服务群，调整膳食结构，按医嘱补充靶向营养素...',
+  },
+  {
+    name: 'secondStage',
+    label: '第二阶段 (巩固期 / 31~60天)',
+    reqMsg: '请输入第二阶段内容',
+    maxLength: 300,
+    placeholder: '评估阶段性生化指标与饮食依从性，强化有氧运动方案，动态调整干预节奏...',
+  },
+  {
+    name: 'thirdStage',
+    label: '第三阶段 (维持期 / 61~90天)',
+    reqMsg: '请输入第三阶段内容',
+    maxLength: 310,
+    placeholder: '巩固良好生活方式，形成长效健康防护盾，安排终末期全套复查与健康管理综合总结...',
+  },
+] as const
+
+const AUDIT_TAG_CONFIG: Record<number, { color: string; text: string; icon: 'clock' | 'check' | 'close' }> = {
+  0: { color: 'default', text: '待审核', icon: 'clock' },
+  1: { color: 'cyan', text: '营养师通过', icon: 'check' },
+  2: { color: 'error', text: '营养师驳回', icon: 'close' },
+  3: { color: 'success', text: '医师通过', icon: 'check' },
+  4: { color: 'error', text: '医师驳回', icon: 'close' },
+  5: { color: 'warning', text: '数据不全', icon: 'clock' },
+}
+
+function renderAuditStatusTag(status?: number) {
+  const cfg = status !== undefined ? AUDIT_TAG_CONFIG[status] : undefined
+  if (!cfg) return <Tag color="default">方案已生成</Tag>
+  const IconComp =
+    cfg.icon === 'check'
+      ? CheckCircleOutlined
+      : cfg.icon === 'close'
+        ? CloseCircleOutlined
+        : ClockCircleOutlined
+  return (
+    <Tag color={cfg.color}>
+      <IconComp /> {cfg.text}
+    </Tag>
+  )
+}
+
+function buildSchemeFormValues(detail: HealthSchemeDetail, record: HealthSchemeRecord) {
+  return {
+    userName: detail.userName || record.customerName || record.userName,
+    age: detail.age,
+    gender: detail.gender,
+    hcyNo: detail.hcyNo,
+    value: detail.value,
+    cholesterol: detail.cholesterol,
+    protein: detail.protein,
+    diet: detail.diet,
+    motion: detail.motion,
+    smoke: detail.smoke,
+    drink: detail.drink,
+    sleep: detail.sleep,
+    socialize: detail.socialize,
+    allergyHistory: detail.allergyHistory,
+    medicalHistory: detail.medicalHistory,
+    dietSuitable: detail.dietSuitable,
+    dietLimit: detail.dietLimit,
+    dietTaboo: detail.dietTaboo,
+    nutritionalGoal: detail.nutritionalGoal,
+    healthFocus: detail.healthFocus,
+    checkItem: detail.checkItem,
+    retestItem: detail.retestItem,
+    firstStage: detail.firstStage,
+    secondStage: detail.secondStage,
+    thirdStage: detail.thirdStage,
+    doctorId: detail.doctorId || record.doctorId,
+  }
+}
+
 export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
   visible,
   schemeRecord,
@@ -92,15 +214,11 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
   const [layoutMode, setLayoutMode] = useState<'split' | 'form' | 'preview'>('split')
   const [previewVersion, setPreviewVersion] = useState<'doctor' | 'original'>('doctor')
   const [localStatus, setLocalStatus] = useState<SchemeStatusResult | null>(null)
-
-  // 更换/选择体检报告弹窗状态
   const [reportPickerVisible, setReportPickerVisible] = useState(false)
   const [reportPickerLoading, setReportPickerLoading] = useState(false)
   const [availableReports, setAvailableReports] = useState<MedicalReport[]>([])
 
   const reportFileService = ReportFileService.getInstance()
-
-  // 客户与方案基础信息提取
   const custName = schemeRecord?.customerName || schemeRecord?.userName || customer?.customerName || '客户'
   const custMobile = schemeRecord?.mobile || customer?.mobile || ''
   const custId = customer?.id ?? customer?.customerId ?? schemeRecord?.customerId ?? schemeRecord?.id ?? ''
@@ -112,55 +230,41 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
   const metricLabel = getTargetMetricLabel(schemeCodeType)
   const isAnyiCustomer = schemeRecord?.recordsType === 6
 
-  // 计算当前查看的 PDF 链接（支持初版与修改版对比切换）
   const doctorUrl = schemeRecord?.doctorFileUrl || detailData?.doctorFileUrl || ''
   const originalUrl = schemeRecord?.fileUrl || detailData?.fileUrl || ''
-
   const activePdfUrl = useMemo(() => {
-    if (previewVersion === 'doctor' && doctorUrl) {
-      return doctorUrl
-    }
-    if (previewVersion === 'original' && originalUrl) {
-      return originalUrl
-    }
+    if (previewVersion === 'doctor' && doctorUrl) return doctorUrl
+    if (previewVersion === 'original' && originalUrl) return originalUrl
     return doctorUrl || originalUrl || ''
   }, [previewVersion, doctorUrl, originalUrl])
 
-  // 检查本地方案归档状态
-  const checkStatus = async () => {
-    if (!schemeRecord || !schemeRecord.id) return
+  const checkStatus = useCallback(async () => {
+    if (!schemeRecord?.id) return
     try {
-      const fileName = buildHealthSchemeFileName(schemeRecord)
       const st = await reportFileService.checkSchemeStatus({
         customerName: custName,
         mobile: custMobile,
         customerId: custId,
         schemeId: schemeRecord.id,
-        fileName,
+        fileName: buildHealthSchemeFileName(schemeRecord),
       })
       setLocalStatus(st)
-    } catch (err) {
-      console.warn('检查方案本地存储状态失败:', err)
+    } catch {
+      // ignore local status error
     }
-  }
+  }, [schemeRecord, custName, custMobile, custId, reportFileService])
 
-  // 加载审核医师列表
   useEffect(() => {
     if (visible) {
       PatientService.getInstance()
         .fetchStaffByRole('医师')
-        .then(list => {
-          setDoctorOptions(list)
-        })
-        .catch(err => {
-          console.warn('Load doctor list failed:', err)
-        })
+        .then(setDoctorOptions)
+        .catch(() => {})
     }
   }, [visible])
 
-  // 加载方案编辑详情
   useEffect(() => {
-    if (!visible || !schemeRecord) {
+    if (!visible || !schemeRecord?.id) {
       form.resetFields()
       setDetailData(null)
       setBoundReports([])
@@ -171,98 +275,39 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
       return
     }
 
-    const schemeId = schemeRecord.id
-    if (!schemeId) return
-
     setLoading(true)
     checkStatus()
-
     PatientService.getInstance()
-      .fetchHealthSchemeDetail(schemeId)
+      .fetchHealthSchemeDetail(schemeRecord.id)
       .then(detail => {
         setDetailData(detail)
-        const reportList = Array.isArray(detail.peMedicalReportList)
-          ? [...detail.peMedicalReportList]
-          : []
-        setBoundReports(reportList)
-        const indList = Array.isArray(detail.indicatorList) ? [...detail.indicatorList] : []
-        setIndicators(indList)
-
-        // 默认显示版本：若有医师修改版则优先，否则初版
-        if (detail.doctorFileUrl || schemeRecord.doctorFileUrl) {
-          setPreviewVersion('doctor')
-        } else {
-          setPreviewVersion('original')
-        }
-
-        // 初始化表单
-        form.setFieldsValue({
-          userName: detail.userName || schemeRecord.customerName || schemeRecord.userName,
-          age: detail.age,
-          gender: detail.gender,
-          hcyNo: detail.hcyNo,
-          value: detail.value,
-          cholesterol: detail.cholesterol,
-          protein: detail.protein,
-          // 生活习惯
-          diet: detail.diet,
-          motion: detail.motion,
-          smoke: detail.smoke,
-          drink: detail.drink,
-          sleep: detail.sleep,
-          socialize: detail.socialize,
-          allergyHistory: detail.allergyHistory,
-          medicalHistory: detail.medicalHistory,
-          // 饮食宜忌
-          dietSuitable: detail.dietSuitable,
-          dietLimit: detail.dietLimit,
-          dietTaboo: detail.dietTaboo,
-          // 目标与焦点
-          nutritionalGoal: detail.nutritionalGoal,
-          healthFocus: detail.healthFocus,
-          // 医生建议与分阶段
-          checkItem: detail.checkItem,
-          retestItem: detail.retestItem,
-          firstStage: detail.firstStage,
-          secondStage: detail.secondStage,
-          thirdStage: detail.thirdStage,
-          // 审核医师
-          doctorId: detail.doctorId || schemeRecord.doctorId,
-        })
+        setBoundReports(Array.isArray(detail.peMedicalReportList) ? [...detail.peMedicalReportList] : [])
+        setIndicators(Array.isArray(detail.indicatorList) ? [...detail.indicatorList] : [])
+        setPreviewVersion(detail.doctorFileUrl || schemeRecord.doctorFileUrl ? 'doctor' : 'original')
+        form.setFieldsValue(buildSchemeFormValues(detail, schemeRecord))
       })
-      .catch(err => {
-        message.error(`获取健管方案详情失败: ${err.message || err}`)
-      })
-      .finally(() => {
-        setLoading(false)
-      })
-  }, [visible, schemeRecord, form])
+      .catch(err => message.error(`获取健管方案详情失败: ${err.message || err}`))
+      .finally(() => setLoading(false))
+  }, [visible, schemeRecord, form, checkStatus])
 
-  // 打开“更换/选择体检报告”弹窗（对齐 EditScenariosDialog.vue changeReport，安颐客户仅查 anyiHealth: 1）
   const handleOpenReportPicker = async () => {
     setReportPickerVisible(true)
     setReportPickerLoading(true)
     try {
       const patientService = PatientService.getInstance()
       let archiveCustomerId: string | number | undefined = customer?.id
-
       if (custMobile) {
         const profile = await patientService.fetchCustomerProfile({ mobile: custMobile })
-        if (profile.customer?.id !== undefined && profile.customer?.id !== null && profile.customer?.id !== '') {
+        if (profile.customer?.id != null && profile.customer?.id !== '') {
           archiveCustomerId = profile.customer.id
         }
       }
-
-      if (!archiveCustomerId) {
-        archiveCustomerId = schemeRecord?.customerId
-      }
-
+      if (!archiveCustomerId) archiveCustomerId = schemeRecord?.customerId
       if (!archiveCustomerId) {
         message.warning('无法获取客户系统档案编号，请先在客户档案中查看')
         setAvailableReports([])
         return
       }
-
       const list = await patientService.fetchCustomerReports(
         archiveCustomerId,
         isAnyiCustomer ? { anyiHealth: 1 } : undefined
@@ -276,77 +321,22 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
     }
   }
 
-  // 确认选择关联报告（reportType === 3 时同步清空异常指标）
   const handleSelectReport = (report: MedicalReport) => {
     const mapped = mapSelectedReportToSchemeItem(report)
     setBoundReports([mapped])
-    if (Number(mapped.reportType) === 3) {
-      setIndicators([])
-    }
+    if (Number(mapped.reportType) === 3) setIndicators([])
     setReportPickerVisible(false)
     message.success(`已关联报告：${mapped.id}`)
   }
 
-  // 添加异常指标
-  const handleAddIndicator = () => {
-    if (indicators.length >= 20) {
-      message.warning('最多只能添加20个异常指标')
-      return
-    }
-    setIndicators(prev => [...prev, { indicatorName: '', indicatorValue: '' }])
-  }
-
-  // 移除异常指标
-  const handleRemoveIndicator = (index: number) => {
-    setIndicators(prev => prev.filter((_, idx) => idx !== index))
-  }
-
-  // 修改异常指标
-  const handleIndicatorChange = (index: number, field: 'indicatorName' | 'indicatorValue', val: string) => {
-    setIndicators(prev => {
-      const copy = [...prev]
-      copy[index] = { ...copy[index], [field]: val }
-      return copy
-    })
-  }
-
-  // 重置表单回当前加载的数据
   const handleResetForm = () => {
     if (!detailData || !schemeRecord) return
-    form.setFieldsValue({
-      userName: detailData.userName || schemeRecord.customerName || schemeRecord.userName,
-      age: detailData.age,
-      gender: detailData.gender,
-      hcyNo: detailData.hcyNo,
-      value: detailData.value,
-      cholesterol: detailData.cholesterol,
-      protein: detailData.protein,
-      diet: detailData.diet,
-      motion: detailData.motion,
-      smoke: detailData.smoke,
-      drink: detailData.drink,
-      sleep: detailData.sleep,
-      socialize: detailData.socialize,
-      allergyHistory: detailData.allergyHistory,
-      medicalHistory: detailData.medicalHistory,
-      dietSuitable: detailData.dietSuitable,
-      dietLimit: detailData.dietLimit,
-      dietTaboo: detailData.dietTaboo,
-      nutritionalGoal: detailData.nutritionalGoal,
-      healthFocus: detailData.healthFocus,
-      checkItem: detailData.checkItem,
-      retestItem: detailData.retestItem,
-      firstStage: detailData.firstStage,
-      secondStage: detailData.secondStage,
-      thirdStage: detailData.thirdStage,
-      doctorId: detailData.doctorId || schemeRecord.doctorId,
-    })
+    form.setFieldsValue(buildSchemeFormValues(detailData, schemeRecord))
     setBoundReports(Array.isArray(detailData.peMedicalReportList) ? [...detailData.peMedicalReportList] : [])
     setIndicators(Array.isArray(detailData.indicatorList) ? [...detailData.indicatorList] : [])
     message.info('表单已重置为服务器保存内容')
   }
 
-  // 在 Windows 资源管理器中高亮定位文件
   const handleOpenFolder = async () => {
     if (!localStatus) return
     try {
@@ -354,25 +344,22 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
         localStatus.schemeDir,
         localStatus.exists ? localStatus.localPath : undefined
       )
-    } catch (err) {
+    } catch {
       message.error('定位本地方案目录失败')
     }
   }
 
-  // 一键下载方案 PDF 并发送客户（使用脱敏去手机号规范格式）
   const handleDownloadPdf = async () => {
     if (!schemeRecord || !activePdfUrl) {
       message.warning('该方案暂无有效 PDF 附件文件')
       return
     }
-
     try {
       setDownloading(true)
       const fileName = buildHealthSchemeFileName(schemeRecord)
-
       let downloadedLocally = false
       try {
-        const downloadRes = await reportFileService.downloadSchemeFile({
+        const res = await reportFileService.downloadSchemeFile({
           customerName: custName,
           mobile: custMobile,
           customerId: custId,
@@ -380,25 +367,16 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
           fileUrl: activePdfUrl,
           fileName,
         })
-        if (downloadRes.success) {
-          downloadedLocally = true
-        }
-      } catch (err) {
-        console.warn('Tauri 方案本地下载失败，降级浏览器下载:', err)
+        downloadedLocally = res.success
+      } catch {
+        // fallback browser download
       }
-
-      if (!downloadedLocally) {
-        downloadFile(activePdfUrl, fileName)
-      }
-
-      // 上报后台增加下载计数
+      if (!downloadedLocally) downloadFile(activePdfUrl, fileName)
       if (schemeRecord.id) {
         await PatientService.getInstance().recordHealthSchemeDownload(schemeRecord.id)
         onDownloadSuccess?.(schemeRecord.id)
       }
-
       await checkStatus()
-
       message.success('方案已保存至本地客户文件夹，并已记录系统下载计数！')
     } catch (err) {
       message.error(`下载失败: ${err instanceof Error ? err.message : String(err)}`)
@@ -412,16 +390,11 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
     finalIndicators: HealthSchemeIndicator[]
   ) => {
     if (!schemeRecord?.id) return
-
-    // 匹配选中的医师姓名
     let doctorName = detailData?.doctorName || schemeRecord.doctorName || ''
-    if (values.doctorId !== undefined && values.doctorId !== null) {
+    if (values.doctorId != null) {
       const matched = doctorOptions.find(d => String(d.value) === String(values.doctorId))
-      if (matched) {
-        doctorName = matched.label
-      }
+      if (matched) doctorName = matched.label
     }
-
     const payload = normalizeHealthSchemeUpdatePayload({
       detailData,
       formValues: values,
@@ -430,7 +403,6 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
       indicatorList: finalIndicators,
       doctorName,
     })
-
     setSubmitting(true)
     try {
       await PatientService.getInstance().updateHealthSchemeRecord(payload)
@@ -438,36 +410,27 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
       onSuccess?.()
       onClose()
     } catch (err) {
-      if (err instanceof Error) {
-        message.error(`提交失败: ${err.message}`)
-      }
+      if (err instanceof Error) message.error(`提交失败: ${err.message}`)
     } finally {
       setSubmitting(false)
     }
   }
 
-  // 提交修改并重新生成（严格对齐 admin-web EditScenariosDialog.vue 校验与 ReportScenario.toJSON()）
   const handleSubmit = async () => {
     try {
       if (!schemeRecord?.id) {
         message.warning('缺少方案编号')
         return
       }
-
-      // 1. 必须绑定体检报告（与旧网页版一致）
       if (boundReports.length === 0) {
         message.warning('请先关联/选择体检报告，再提交重生成')
         return
       }
-
       const values = await form.validateFields()
-
-      // 2. reportType === 3 时强制清空异常指标；其他类型校验指标名和指标值均非空
       if (isNoReplyReport) {
         await executeUpdateSubmit(values, [])
         return
       }
-
       const { validIndicators, incompleteCount } = partitionHealthSchemeIndicators(indicators)
       if (incompleteCount > 0) {
         Modal.confirm({
@@ -482,37 +445,28 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
         })
         return
       }
-
       await executeUpdateSubmit(values, validIndicators)
     } catch (err) {
-      // AntD 表单校验失败自带字段提示，这里仅记录非校验错误
-      if (err instanceof Error) {
-        message.error(`提交失败: ${err.message}`)
-      }
+      if (err instanceof Error) message.error(`提交失败: ${err.message}`)
     }
   }
 
   const isAsyncProcessing = detailData?.async === 1 || schemeRecord?.async === 1
 
-  // 审核状态 Tag
-  const getAuditStatusTag = (status?: number) => {
-    switch (status) {
-      case 0:
-        return <Tag color="default"><ClockCircleOutlined /> 待审核</Tag>
-      case 1:
-        return <Tag color="cyan"><CheckCircleOutlined /> 营养师通过</Tag>
-      case 2:
-        return <Tag color="error"><CloseCircleOutlined /> 营养师驳回</Tag>
-      case 3:
-        return <Tag color="success"><CheckCircleOutlined /> 医师通过</Tag>
-      case 4:
-        return <Tag color="error"><CloseCircleOutlined /> 医师驳回</Tag>
-      case 5:
-        return <Tag color="warning"><ClockCircleOutlined /> 数据不全</Tag>
-      default:
-        return <Tag color="default">方案已生成</Tag>
-    }
-  }
+  const reportColumns = [
+    { title: '报告编号', dataIndex: 'id', width: 110 },
+    {
+      title: '报告类型',
+      dataIndex: 'reportType',
+      width: 130,
+      render: (type: number) => (
+        <Tag color={Number(type) === 3 ? 'default' : 'blue'}>{getSchemeReportTypeLabel(type)}</Tag>
+      ),
+    },
+    { title: '体检时间', dataIndex: 'reportTime', width: 120, render: (t: string) => t || '-' },
+    { title: '体检机构', dataIndex: 'medicalOrg', ellipsis: true, render: (t: string) => t || '-' },
+    { title: '上传时间', dataIndex: 'uploadTime', width: 145, render: (t: string) => t || '-' },
+  ]
 
   return (
     <>
@@ -522,33 +476,29 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
             <Space size="middle" wrap>
               <Space size="small">
                 <FormOutlined style={{ color: '#1890ff', fontSize: 18 }} />
-                <span style={{ fontWeight: 600, fontSize: 16 }}>
-                  健管方案修改与效果实时对照
-                </span>
+                <span style={{ fontWeight: 600, fontSize: 16 }}>健管方案修改与效果实时对照</span>
               </Space>
               <Tag color="blue">{custName}</Tag>
               <Tag color={isAnyiCustomer ? 'volcano' : 'cyan'}>
                 {isAnyiCustomer ? '安颐健康方案' : '三好卡方案'}
               </Tag>
-              {getAuditStatusTag(schemeRecord?.auditStatus)}
+              {renderAuditStatusTag(schemeRecord?.auditStatus)}
               {schemeRecord?.doctorDownload !== undefined && (
-                <Tag color="purple">已下载: <b>{schemeRecord.doctorDownload}</b> 次</Tag>
+                <Tag color="purple">
+                  已下载: <b>{schemeRecord.doctorDownload}</b> 次
+                </Tag>
               )}
             </Space>
-
-            {/* 右侧视图布局切换器 */}
-            <Space size="small">
-              <Segmented
-                size="small"
-                value={layoutMode}
-                onChange={val => setLayoutMode(val as any)}
-                options={[
-                  { label: '左右对照', value: 'split', icon: <SplitCellsOutlined /> },
-                  { label: '专注表单', value: 'form', icon: <FormOutlined /> },
-                  { label: '仅看预览', value: 'preview', icon: <EyeOutlined /> },
-                ]}
-              />
-            </Space>
+            <Segmented
+              size="small"
+              value={layoutMode}
+              onChange={val => setLayoutMode(val as any)}
+              options={[
+                { label: '左右对照', value: 'split', icon: <SplitCellsOutlined /> },
+                { label: '专注表单', value: 'form', icon: <FormOutlined /> },
+                { label: '仅看预览', value: 'preview', icon: <EyeOutlined /> },
+              ]}
+            />
           </div>
         }
         open={visible}
@@ -564,12 +514,7 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
             取消
           </Button>,
           activePdfUrl && (
-            <Button
-              key="download"
-              icon={<DownloadOutlined />}
-              loading={downloading}
-              onClick={handleDownloadPdf}
-            >
+            <Button key="download" icon={<DownloadOutlined />} loading={downloading} onClick={handleDownloadPdf}>
               下载 PDF 并发给客户
             </Button>
           ),
@@ -587,7 +532,6 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
       >
         <Spin spinning={loading} tip="正在拉取健管方案详情...">
           <div style={{ display: 'flex', height: '78vh', gap: 16, width: '100%', overflow: 'hidden' }}>
-            {/* ===================== 左侧：表单编辑区 ===================== */}
             <div
               style={{
                 flex: layoutMode === 'preview' ? '0 0 0px' : layoutMode === 'form' ? '1 1 100%' : '1 1 52%',
@@ -649,38 +593,20 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
                 )}
 
                 <Form form={form} layout="vertical" size="small">
-                  {/* 1. 封面与基本信息 */}
                   <Card size="small" title="1. 封面客户基本信息" style={{ marginBottom: 12 }}>
                     <Row gutter={12}>
-                      <Col span={6}>
-                        <Form.Item label="客户姓名" name="userName">
-                          <Input disabled placeholder="客户姓名" />
-                        </Form.Item>
-                      </Col>
-                      <Col span={6}>
-                        <Form.Item label="年龄" name="age">
-                          <Input disabled placeholder="年龄" />
-                        </Form.Item>
-                      </Col>
-                      <Col span={6}>
-                        <Form.Item label="性别" name="gender">
-                          <Input disabled placeholder="性别" />
-                        </Form.Item>
-                      </Col>
-                      <Col span={6}>
-                        <Form.Item label="健康档案编号" name="hcyNo">
-                          <Input disabled placeholder="档案号" />
-                        </Form.Item>
-                      </Col>
+                      {COVER_BASE_FIELDS.map(f => (
+                        <Col span={6} key={f.name}>
+                          <Form.Item label={f.label} name={f.name}>
+                            <Input disabled placeholder={f.placeholder} />
+                          </Form.Item>
+                        </Col>
+                      ))}
                     </Row>
-
                     <Row gutter={12}>
                       <Col span={showGxzFields ? 8 : 12}>
                         <Form.Item label={metricLabel} name="value">
-                          <Input
-                            disabled={!hasMedicalReport}
-                            placeholder={`输入${metricLabel}`}
-                          />
+                          <Input disabled={!hasMedicalReport} placeholder={`输入${metricLabel}`} />
                         </Form.Item>
                       </Col>
                       {showGxzFields && (
@@ -700,7 +626,6 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
                     </Row>
                   </Card>
 
-                  {/* 1.5 关联体检报告（严格对齐旧网页版：必选体检报告并同步 reportType） */}
                   <Card
                     size="small"
                     title={
@@ -725,41 +650,7 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
                         rowKey={record => String(record.id)}
                         pagination={false}
                         size="small"
-                        columns={[
-                          {
-                            title: '报告编号',
-                            dataIndex: 'id',
-                            width: 110,
-                          },
-                          {
-                            title: '报告类型',
-                            dataIndex: 'reportType',
-                            width: 130,
-                            render: (type: number) => (
-                              <Tag color={Number(type) === 3 ? 'default' : 'blue'}>
-                                {getSchemeReportTypeLabel(type)}
-                              </Tag>
-                            ),
-                          },
-                          {
-                            title: '体检时间',
-                            dataIndex: 'reportTime',
-                            width: 120,
-                            render: (t: string) => t || '-',
-                          },
-                          {
-                            title: '体检机构',
-                            dataIndex: 'medicalOrg',
-                            ellipsis: true,
-                            render: (t: string) => t || '-',
-                          },
-                          {
-                            title: '上传时间',
-                            dataIndex: 'uploadTime',
-                            width: 145,
-                            render: (t: string) => t || '-',
-                          },
-                        ]}
+                        columns={reportColumns}
                       />
                     ) : (
                       <Alert
@@ -775,7 +666,6 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
                     )}
                   </Card>
 
-                  {/* 2. 异常指标表（reportType === 3 无回复提醒记录时隐藏并清空） */}
                   {hasMedicalReport && !isNoReplyReport && (
                     <Card
                       size="small"
@@ -788,7 +678,13 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
                             size="small"
                             icon={<PlusOutlined />}
                             disabled={!hasMedicalReport || indicators.length >= 20}
-                            onClick={handleAddIndicator}
+                            onClick={() => {
+                              if (indicators.length >= 20) {
+                                message.warning('最多只能添加20个异常指标')
+                                return
+                              }
+                              setIndicators(prev => [...prev, { indicatorName: '', indicatorValue: '' }])
+                            }}
                           >
                             添加指标
                           </Button>
@@ -807,12 +703,7 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
                           pagination={false}
                           size="small"
                           columns={[
-                            {
-                              title: '序号',
-                              width: 50,
-                              align: 'center',
-                              render: (_, __, idx) => idx + 1,
-                            },
+                            { title: '序号', width: 50, align: 'center', render: (_, __, idx) => idx + 1 },
                             {
                               title: '指标名称',
                               dataIndex: 'indicatorName',
@@ -821,7 +712,11 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
                                   value={text}
                                   disabled={!hasMedicalReport}
                                   placeholder="如：空腹血糖、同型半胱氨酸"
-                                  onChange={e => handleIndicatorChange(idx, 'indicatorName', e.target.value)}
+                                  onChange={e =>
+                                    setIndicators(prev =>
+                                      prev.map((item, i) => (i === idx ? { ...item, indicatorName: e.target.value } : item))
+                                    )
+                                  }
                                 />
                               ),
                             },
@@ -833,7 +728,11 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
                                   value={text}
                                   disabled={!hasMedicalReport}
                                   placeholder="如：6.8 mmol/L ↑"
-                                  onChange={e => handleIndicatorChange(idx, 'indicatorValue', e.target.value)}
+                                  onChange={e =>
+                                    setIndicators(prev =>
+                                      prev.map((item, i) => (i === idx ? { ...item, indicatorValue: e.target.value } : item))
+                                    )
+                                  }
                                 />
                               ),
                             },
@@ -848,7 +747,7 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
                                   size="small"
                                   disabled={!hasMedicalReport}
                                   icon={<DeleteOutlined />}
-                                  onClick={() => handleRemoveIndicator(idx)}
+                                  onClick={() => setIndicators(prev => prev.filter((_, i) => i !== idx))}
                                 />
                               ),
                             },
@@ -858,98 +757,37 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
                     </Card>
                   )}
 
-                  {/* 3. 生活习惯与既往史 */}
                   <Card size="small" title="3. 客户健康状况与生活习惯" style={{ marginBottom: 12 }}>
                     <Row gutter={12}>
-                      <Col span={8}>
-                        <Form.Item label="饮食习惯" name="diet">
-                          <Input disabled={!hasMedicalReport} placeholder="如：高盐高油、不规律" />
-                        </Form.Item>
-                      </Col>
-                      <Col span={8}>
-                        <Form.Item label="运动习惯" name="motion">
-                          <Input disabled={!hasMedicalReport} placeholder="如：极少运动、每周散步2次" />
-                        </Form.Item>
-                      </Col>
-                      <Col span={8}>
-                        <Form.Item label="吸烟史" name="smoke">
-                          <Input disabled={!hasMedicalReport} placeholder="如：吸烟10年，每日半包" />
-                        </Form.Item>
-                      </Col>
-                      <Col span={8}>
-                        <Form.Item label="饮酒史" name="drink">
-                          <Input disabled={!hasMedicalReport} placeholder="如：偶有应酬饮酒" />
-                        </Form.Item>
-                      </Col>
-                      <Col span={8}>
-                        <Form.Item label="睡眠情况" name="sleep">
-                          <Input disabled={!hasMedicalReport} placeholder="如：入睡困难，睡眠6小时" />
-                        </Form.Item>
-                      </Col>
-                      <Col span={8}>
-                        <Form.Item label="社交压力" name="socialize">
-                          <Input disabled={!hasMedicalReport} placeholder="如：工作节奏快，压力较大" />
-                        </Form.Item>
-                      </Col>
-                      <Col span={12}>
-                        <Form.Item label="过敏史" name="allergyHistory">
-                          <Input disabled={!hasMedicalReport} placeholder="如：青霉素过敏、海鲜轻度过敏" />
-                        </Form.Item>
-                      </Col>
-                      <Col span={12}>
-                        <Form.Item label="疾病史" name="medicalHistory">
-                          <Input disabled={!hasMedicalReport} placeholder="如：高血压病史3年，规律服药" />
-                        </Form.Item>
-                      </Col>
+                      {LIFESTYLE_FIELDS.map(f => (
+                        <Col span={f.span} key={f.name}>
+                          <Form.Item label={f.label} name={f.name}>
+                            <Input disabled={!hasMedicalReport} placeholder={f.placeholder} />
+                          </Form.Item>
+                        </Col>
+                      ))}
                     </Row>
                   </Card>
 
-                  {/* 4. 饮食宜忌（核心医嘱） */}
                   <Card size="small" title="4. 饮食宜忌（核心膳食营养医嘱）" style={{ marginBottom: 12 }}>
-                    <Form.Item
-                      label="饮食宜 (推荐摄入食物与营养配比)"
-                      name="dietSuitable"
-                      rules={[{ required: true, message: '请输入饮食宜内容' }]}
-                    >
-                      <TextArea
-                        rows={2}
-                        maxLength={133}
-                        showCount
-                        disabled={!hasMedicalReport}
-                        placeholder="多摄入深绿色十字花科蔬菜、富含B族维生素食物、深海鱼类及全谷物..."
-                      />
-                    </Form.Item>
-
-                    <Form.Item
-                      label="饮食限制吃 (需严格控量摄入)"
-                      name="dietLimit"
-                      rules={[{ required: true, message: '请输入饮食限制吃内容' }]}
-                    >
-                      <TextArea
-                        rows={2}
-                        maxLength={80}
-                        showCount
-                        disabled={!hasMedicalReport}
-                        placeholder="限制动物内脏、油炸食品、精制糖及高盐加工肉制品摄入..."
-                      />
-                    </Form.Item>
-
-                    <Form.Item
-                      label="饮食禁忌 (明确禁止或严重冲突)"
-                      name="dietTaboo"
-                      rules={[{ required: true, message: '请输入饮食禁忌内容' }]}
-                    >
-                      <TextArea
-                        rows={2}
-                        maxLength={88}
-                        showCount
-                        disabled={!hasMedicalReport}
-                        placeholder="忌暴饮暴食、忌空腹大量饮酒、忌霉变或生冷不洁食物..."
-                      />
-                    </Form.Item>
+                    {DIET_ADVICE_FIELDS.map(f => (
+                      <Form.Item
+                        key={f.name}
+                        label={f.label}
+                        name={f.name}
+                        rules={[{ required: true, message: f.reqMsg }]}
+                      >
+                        <TextArea
+                          rows={2}
+                          maxLength={f.maxLength}
+                          showCount
+                          disabled={!hasMedicalReport}
+                          placeholder={f.placeholder}
+                        />
+                      </Form.Item>
+                    ))}
                   </Card>
 
-                  {/* 5. 健康聚焦与干预目标 */}
                   <Card size="small" title="5. 改善目标与健康焦点" style={{ marginBottom: 12 }}>
                     <Row gutter={12}>
                       <Col span={12}>
@@ -979,7 +817,6 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
                     </Row>
                   </Card>
 
-                  {/* 6. 医生建议与分阶段管理目标 */}
                   <Card size="small" title="6. 医生专业建议与三阶段落地规划" style={{ marginBottom: 12 }}>
                     <Row gutter={12}>
                       <Col span={12}>
@@ -1013,53 +850,25 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
                         </Form.Item>
                       </Col>
                     </Row>
-
                     <Divider style={{ margin: '10px 0' }} />
-
-                    <Form.Item
-                      label="第一阶段 (启动期 / 1~30天)"
-                      name="firstStage"
-                      rules={[{ required: true, message: '请输入第一阶段内容' }]}
-                    >
-                      <TextArea
-                        rows={3}
-                        maxLength={300}
-                        showCount
-                        disabled={!hasMedicalReport}
-                        placeholder="建立健康档案与企微专属服务群，调整膳食结构，按医嘱补充靶向营养素..."
-                      />
-                    </Form.Item>
-
-                    <Form.Item
-                      label="第二阶段 (巩固期 / 31~60天)"
-                      name="secondStage"
-                      rules={[{ required: true, message: '请输入第二阶段内容' }]}
-                    >
-                      <TextArea
-                        rows={3}
-                        maxLength={300}
-                        showCount
-                        disabled={!hasMedicalReport}
-                        placeholder="评估阶段性生化指标与饮食依从性，强化有氧运动方案，动态调整干预节奏..."
-                      />
-                    </Form.Item>
-
-                    <Form.Item
-                      label="第三阶段 (维持期 / 61~90天)"
-                      name="thirdStage"
-                      rules={[{ required: true, message: '请输入第三阶段内容' }]}
-                    >
-                      <TextArea
-                        rows={3}
-                        maxLength={310}
-                        showCount
-                        disabled={!hasMedicalReport}
-                        placeholder="巩固良好生活方式，形成长效健康防护盾，安排终末期全套复查与健康管理综合总结..."
-                      />
-                    </Form.Item>
+                    {STAGE_FIELDS.map(f => (
+                      <Form.Item
+                        key={f.name}
+                        label={f.label}
+                        name={f.name}
+                        rules={[{ required: true, message: f.reqMsg }]}
+                      >
+                        <TextArea
+                          rows={3}
+                          maxLength={f.maxLength}
+                          showCount
+                          disabled={!hasMedicalReport}
+                          placeholder={f.placeholder}
+                        />
+                      </Form.Item>
+                    ))}
                   </Card>
 
-                  {/* 7. 审核医师选择 */}
                   <Card size="small" title="7. 审核医师配置">
                     <Row gutter={12}>
                       <Col span={12}>
@@ -1082,7 +891,6 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
               </div>
             </div>
 
-            {/* ===================== 右侧：方案 PDF 实时预览区 ===================== */}
             <div
               style={{
                 flex: layoutMode === 'form' ? '0 0 0px' : layoutMode === 'preview' ? '1 1 100%' : '1 1 48%',
@@ -1096,7 +904,6 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
                 minWidth: 0,
               }}
             >
-              {/* 预览区顶部标题工具条 */}
               <div
                 style={{
                   display: 'flex',
@@ -1111,12 +918,8 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
                 <Space size="middle">
                   <Space size="small">
                     <FilePdfOutlined style={{ color: '#ff4d4f', fontSize: 16 }} />
-                    <span style={{ fontWeight: 600, fontSize: 13 }}>
-                      方案 PDF 效果实时对照
-                    </span>
+                    <span style={{ fontWeight: 600, fontSize: 13 }}>方案 PDF 效果实时对照</span>
                   </Space>
-
-                  {/* 多版本切换：若存在医师修改版与初版 */}
                   {doctorUrl && originalUrl && (
                     <Segmented
                       size="small"
@@ -1129,7 +932,6 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
                     />
                   )}
                 </Space>
-
                 <Space size="small">
                   {localStatus?.exists ? (
                     <Tag color="success" icon={<CheckCircleOutlined />}>
@@ -1154,7 +956,6 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
                 </Space>
               </div>
 
-              {/* PDF 核心渲染区 */}
               <div style={{ flex: 1, height: '100%', overflow: 'hidden', position: 'relative' }}>
                 {activePdfUrl ? (
                   <PdfViewer
@@ -1192,7 +993,6 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
         </Spin>
       </Modal>
 
-      {/* 选择/更换体检报告弹窗 */}
       <Modal
         title={isAnyiCustomer ? '选择安颐健康体检报告' : '选择客户体检报告'}
         open={reportPickerVisible}
@@ -1218,11 +1018,7 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
           locale={{
             emptyText: (
               <Empty
-                description={
-                  isAnyiCustomer
-                    ? '该客户暂无安颐入口上传的体检报告'
-                    : '该客户暂无已上传的体检报告'
-                }
+                description={isAnyiCustomer ? '该客户暂无安颐入口上传的体检报告' : '该客户暂无已上传的体检报告'}
               />
             ),
           }}
@@ -1238,34 +1034,7 @@ export const EditHealthSchemeModal: React.FC<EditHealthSchemeModalProps> = ({
                 </Space>
               ),
             },
-            {
-              title: '报告类型',
-              dataIndex: 'reportType',
-              width: 130,
-              render: (type: number) => (
-                <Tag color={Number(type) === 3 ? 'default' : 'blue'}>
-                  {getSchemeReportTypeLabel(type)}
-                </Tag>
-              ),
-            },
-            {
-              title: '体检日期',
-              dataIndex: 'reportTime',
-              width: 120,
-              render: (t: string) => t || '-',
-            },
-            {
-              title: '体检机构',
-              dataIndex: 'medicalOrg',
-              ellipsis: true,
-              render: (t: string) => t || '-',
-            },
-            {
-              title: '上传时间',
-              dataIndex: 'uploadTime',
-              width: 145,
-              render: (t: string) => t || '-',
-            },
+            ...reportColumns.slice(1),
             {
               title: '操作',
               key: 'action',
