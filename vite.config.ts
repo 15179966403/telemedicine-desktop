@@ -20,15 +20,6 @@ export default defineConfig(async () => ({
         manualChunks: {
           'react-vendor': ['react', 'react-dom', 'react-router-dom'],
           'antd-vendor': ['antd'],
-          'tiptap-vendor': [
-            '@tiptap/core',
-            '@tiptap/extension-table',
-            '@tiptap/markdown',
-            '@tiptap/pm',
-            '@tiptap/react',
-            '@tiptap/starter-kit',
-          ],
-          'pdfjs-vendor': ['pdfjs-dist'],
         },
       },
     },

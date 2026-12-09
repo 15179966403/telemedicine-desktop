@@ -197,6 +197,10 @@ export interface ReportMultiInterpretation {
   reasoning_content?: string | null
   interpretation_model?: string | null
   interpretation_updated_at?: string | null
+  comparison_json?: string | null
+  comparison_reasoning?: string | null
+  comparison_model?: string | null
+  comparison_updated_at?: string | null
   created_at: string
   updated_at: string
 }
@@ -211,4 +215,57 @@ export interface SaveReportMultiInterpretationInput {
   reasoning_content?: string | null
   interpretation_model?: string | null
   interpretation_updated_at?: string | null
+  comparison_json?: string | null
+  comparison_reasoning?: string | null
+  comparison_model?: string | null
+  comparison_updated_at?: string | null
+}
+
+export type ComparisonTrend =
+  | 'worsened'
+  | 'new_abnormal'
+  | 'fluctuating'
+  | 'improved'
+  | 'abnormal_only'
+  | 'stable'
+  | 'check_needed'
+
+export type ComparisonMode = 'longitudinal' | 'complementary' | 'mixed'
+
+export interface ComparisonReportColumn {
+  key: string
+  reportId?: string
+  label: string
+  subLabel?: string
+}
+
+export interface IndicatorComparisonRow {
+  category: string
+  indicator: string
+  unit?: string
+  referenceRange?: string
+  values: Record<string, string>
+  trend: ComparisonTrend
+  trendLabel: string
+  isAbnormal: boolean
+  note?: string
+}
+
+export interface FindingComparisonRow {
+  category: string
+  item: string
+  findings: Record<string, string>
+  trend: ComparisonTrend
+  trendLabel: string
+  note?: string
+}
+
+export interface MultiReportComparisonResult {
+  summary: string
+  comparisonMode: ComparisonMode
+  columns: ComparisonReportColumn[]
+  indicatorRows: IndicatorComparisonRow[]
+  stableIndicatorRows: IndicatorComparisonRow[]
+  findingRows: FindingComparisonRow[]
+  dataWarnings: string[]
 }

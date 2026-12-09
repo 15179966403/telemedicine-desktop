@@ -878,6 +878,18 @@ export class AIService {
         prev?.interpretation_updated_at,
         null
       ),
+      comparison_json: pickDefined(input.comparison_json, prev?.comparison_json, null),
+      comparison_reasoning: pickDefined(
+        input.comparison_reasoning,
+        prev?.comparison_reasoning,
+        null
+      ),
+      comparison_model: pickDefined(input.comparison_model, prev?.comparison_model, null),
+      comparison_updated_at: pickDefined(
+        input.comparison_updated_at,
+        prev?.comparison_updated_at,
+        null
+      ),
       created_at: prev?.created_at ?? now,
       updated_at: now,
     }

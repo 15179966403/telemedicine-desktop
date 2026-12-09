@@ -161,7 +161,7 @@ pub async fn auth_save_session(
                    updated_at = excluded.updated_at",
                 params![user_id, username, token, now, expires],
             );
-        }
+        };
     }
     Ok(())
 }

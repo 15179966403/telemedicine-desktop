@@ -799,8 +799,12 @@ impl AiDao {
             reasoning_content: row.get(8)?,
             interpretation_model: row.get(9)?,
             interpretation_updated_at: row.get(10)?,
-            created_at: row.get(11)?,
-            updated_at: row.get(12)?,
+            comparison_json: row.get(11)?,
+            comparison_reasoning: row.get(12)?,
+            comparison_model: row.get(13)?,
+            comparison_updated_at: row.get(14)?,
+            created_at: row.get(15)?,
+            updated_at: row.get(16)?,
         })
     }
 
@@ -812,7 +816,9 @@ impl AiDao {
         let mut stmt = conn.prepare(
             "SELECT id, patient_id, report_ids_json, report_set_key, reports_snapshot_json,
                     title, custom_prompt, interpretation_text, reasoning_content,
-                    interpretation_model, interpretation_updated_at, created_at, updated_at
+                    interpretation_model, interpretation_updated_at,
+                    comparison_json, comparison_reasoning, comparison_model, comparison_updated_at,
+                    created_at, updated_at
              FROM report_multi_interpretations
              WHERE patient_id = ?1 AND report_set_key = ?2",
         )?;
@@ -830,7 +836,9 @@ impl AiDao {
         let mut stmt = conn.prepare(
             "SELECT id, patient_id, report_ids_json, report_set_key, reports_snapshot_json,
                     title, custom_prompt, interpretation_text, reasoning_content,
-                    interpretation_model, interpretation_updated_at, created_at, updated_at
+                    interpretation_model, interpretation_updated_at,
+                    comparison_json, comparison_reasoning, comparison_model, comparison_updated_at,
+                    created_at, updated_at
              FROM report_multi_interpretations
              WHERE patient_id = ?1
              ORDER BY updated_at DESC",
@@ -843,7 +851,7 @@ impl AiDao {
         Ok(items)
     }
 
-    /// 按 (patient_id, report_set_key) 覆盖保存同一报告组合的联合解读记录
+    /// 按 (patient_id, report_set_key) 覆盖保存同一报告组合的联合解读与指标对比缓存
     pub fn upsert_multi_report_interpretation(
         &self,
         input: &SaveReportMultiInterpretationInput,
@@ -882,6 +890,16 @@ impl AiDao {
                     .interpretation_updated_at
                     .clone()
                     .or(prev.interpretation_updated_at),
+                comparison_json: input.comparison_json.clone().or(prev.comparison_json),
+                comparison_reasoning: input
+                    .comparison_reasoning
+                    .clone()
+                    .or(prev.comparison_reasoning),
+                comparison_model: input.comparison_model.clone().or(prev.comparison_model),
+                comparison_updated_at: input
+                    .comparison_updated_at
+                    .clone()
+                    .or(prev.comparison_updated_at),
                 created_at: prev.created_at,
                 updated_at: now.clone(),
             },
@@ -897,6 +915,10 @@ impl AiDao {
                 reasoning_content: input.reasoning_content.clone(),
                 interpretation_model: input.interpretation_model.clone(),
                 interpretation_updated_at: input.interpretation_updated_at.clone(),
+                comparison_json: input.comparison_json.clone(),
+                comparison_reasoning: input.comparison_reasoning.clone(),
+                comparison_model: input.comparison_model.clone(),
+                comparison_updated_at: input.comparison_updated_at.clone(),
                 created_at: now.clone(),
                 updated_at: now.clone(),
             },
@@ -906,8 +928,10 @@ impl AiDao {
             "INSERT INTO report_multi_interpretations (
                 id, patient_id, report_ids_json, report_set_key, reports_snapshot_json,
                 title, custom_prompt, interpretation_text, reasoning_content,
-                interpretation_model, interpretation_updated_at, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                interpretation_model, interpretation_updated_at,
+                comparison_json, comparison_reasoning, comparison_model, comparison_updated_at,
+                created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(patient_id, report_set_key) DO UPDATE SET
                 report_ids_json = excluded.report_ids_json,
                 reports_snapshot_json = excluded.reports_snapshot_json,
@@ -917,6 +941,10 @@ impl AiDao {
                 reasoning_content = excluded.reasoning_content,
                 interpretation_model = excluded.interpretation_model,
                 interpretation_updated_at = excluded.interpretation_updated_at,
+                comparison_json = excluded.comparison_json,
+                comparison_reasoning = excluded.comparison_reasoning,
+                comparison_model = excluded.comparison_model,
+                comparison_updated_at = excluded.comparison_updated_at,
                 updated_at = excluded.updated_at",
             params![
                 merged.id,
@@ -930,6 +958,10 @@ impl AiDao {
                 merged.reasoning_content,
                 merged.interpretation_model,
                 merged.interpretation_updated_at,
+                merged.comparison_json,
+                merged.comparison_reasoning,
+                merged.comparison_model,
+                merged.comparison_updated_at,
                 merged.created_at,
                 merged.updated_at,
             ],
@@ -1222,6 +1254,10 @@ mod tests {
                 reasoning_content: None,
                 interpretation_model: None,
                 interpretation_updated_at: None,
+                comparison_json: None,
+                comparison_reasoning: None,
+                comparison_model: None,
+                comparison_updated_at: None,
             })
             .is_err());
 
@@ -1238,6 +1274,10 @@ mod tests {
                 reasoning_content: Some("推理 1".to_string()),
                 interpretation_model: Some("deepseek-flash".to_string()),
                 interpretation_updated_at: Some("2026-12-07T01:00:00Z".to_string()),
+                comparison_json: None,
+                comparison_reasoning: None,
+                comparison_model: None,
+                comparison_updated_at: None,
             })
             .unwrap();
         assert_eq!(first.report_set_key, "[\"rep-1\",\"rep-2\"]");
@@ -1255,6 +1295,10 @@ mod tests {
                 reasoning_content: None,
                 interpretation_model: None,
                 interpretation_updated_at: Some("2026-12-07T02:00:00Z".to_string()),
+                comparison_json: None,
+                comparison_reasoning: None,
+                comparison_model: None,
+                comparison_updated_at: None,
             })
             .unwrap();
         assert_eq!(overwritten.id, first.id);
@@ -1263,6 +1307,35 @@ mod tests {
             Some("医生修改后的联合解读")
         );
         assert_eq!(overwritten.custom_prompt.as_deref(), Some("重点对比血脂"));
+
+        // 独立保存该组合的医生指标对比表缓存，不应覆盖已有微信解读
+        let with_comparison = db
+            .dao
+            .upsert_multi_report_interpretation(&SaveReportMultiInterpretationInput {
+                patient_id: "pat-1".to_string(),
+                report_ids: vec!["rep-2".to_string(), "rep-1".to_string()],
+                reports_snapshot_json: None,
+                title: None,
+                custom_prompt: None,
+                interpretation_text: None,
+                reasoning_content: None,
+                interpretation_model: None,
+                interpretation_updated_at: None,
+                comparison_json: Some("{\"summary\":\"血脂升高\"}".to_string()),
+                comparison_reasoning: Some("对比推理".to_string()),
+                comparison_model: Some("deepseek-flash".to_string()),
+                comparison_updated_at: Some("2026-12-07T02:30:00Z".to_string()),
+            })
+            .unwrap();
+        assert_eq!(with_comparison.id, first.id);
+        assert_eq!(
+            with_comparison.interpretation_text.as_deref(),
+            Some("医生修改后的联合解读")
+        );
+        assert_eq!(
+            with_comparison.comparison_json.as_deref(),
+            Some("{\"summary\":\"血脂升高\"}")
+        );
 
         // 保存另一组合 [rep-1, rep-3]，应作为独立记录并存
         let second = db
@@ -1277,6 +1350,10 @@ mod tests {
                 reasoning_content: None,
                 interpretation_model: Some("deepseek-flash".to_string()),
                 interpretation_updated_at: Some("2026-12-07T03:00:00Z".to_string()),
+                comparison_json: None,
+                comparison_reasoning: None,
+                comparison_model: None,
+                comparison_updated_at: None,
             })
             .unwrap();
         assert_ne!(second.id, first.id);

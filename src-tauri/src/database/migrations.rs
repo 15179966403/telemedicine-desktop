@@ -84,6 +84,15 @@ impl MigrationManager {
             disable_foreign_keys: false,
         });
 
+        // 多份体检报告医生指标对比结构化缓存字段
+        migrations.insert(8, Migration {
+            version: 8,
+            description: "Multi-report doctor indicator comparison cache columns".to_string(),
+            up_sql: include_str!("../../migrations/008_multi_report_comparison.sql").to_string(),
+            down_sql: String::new(),
+            disable_foreign_keys: false,
+        });
+
         Self { migrations }
     }
 
@@ -387,5 +396,33 @@ mod tests {
             1
         );
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 7"), 1);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM schema_migrations WHERE version = 8"), 1);
+    }
+
+    #[test]
+    fn migration_8_adds_comparison_columns_to_multi_report_interpretations() {
+        let (_dir, conn) = open_db();
+        let manager = MigrationManager::new();
+        manager.run_migrations_up_to(&conn, 7).unwrap();
+
+        let has_col_before: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('report_multi_interpretations') WHERE name = 'comparison_json'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_col_before, 0);
+
+        manager.run_migrations(&conn).unwrap();
+
+        let added_cols: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('report_multi_interpretations') WHERE name IN ('comparison_json', 'comparison_reasoning', 'comparison_model', 'comparison_updated_at')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(added_cols, 4);
     }
 }

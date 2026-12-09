@@ -46,6 +46,8 @@ import {
   DeleteOutlined,
   HistoryOutlined,
   FileTextOutlined,
+  TableOutlined,
+  MessageOutlined,
 } from '@ant-design/icons'
 import { patientService } from '@/services/patientService'
 import { aiService, DEFAULT_MODEL } from '@/services/ai/aiService'
@@ -58,6 +60,11 @@ import {
   sortReportsChronologically,
   type MultiReportInterpretationItem,
 } from '@/services/ai/reportInterpretation'
+import {
+  buildMultiReportComparisonMessages,
+  parseMultiReportComparisonJson,
+} from '@/services/ai/reportComparison'
+import { MultiReportComparisonView } from './MultiReportComparisonView'
 import { MedicalReportPreviewModal } from '@/components/MedicalReportPreviewModal'
 
 const OcrVerifyModal = lazy(() =>
@@ -191,6 +198,14 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
   const [multiInterpretationUpdatedAt, setMultiInterpretationUpdatedAt] = useState<string | null>(
     null
   )
+  // 多份联合模式独立 Tab：微信客户解读 vs 医生指标对比（独立触发、独立缓存）
+  const [multiRightTab, setMultiRightTab] = useState<'interpretation' | 'comparison'>(
+    'interpretation'
+  )
+  const [multiComparisonJson, setMultiComparisonJson] = useState('')
+  const [multiComparisonReasoning, setMultiComparisonReasoning] = useState('')
+  const [multiComparisonModel, setMultiComparisonModel] = useState('')
+  const [multiComparisonUpdatedAt, setMultiComparisonUpdatedAt] = useState<string | null>(null)
 
   // 运行状态
   const [isApiKeyConfigured, setIsApiKeyConfigured] = useState<boolean>(true)
@@ -207,7 +222,11 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
   const [isGenerating, setIsGenerating] = useState(false)
   const activeStreamRequestRef = useRef<string | null>(null)
   const stopStreamCleanupRef = useRef<(() => void) | null>(null)
+  const [isGeneratingComparison, setIsGeneratingComparison] = useState(false)
+  const activeComparisonRequestRef = useRef<string | null>(null)
+  const stopComparisonCleanupRef = useRef<(() => void) | null>(null)
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const isAnyGenerating = isGenerating || isGeneratingComparison
 
   // 查看原件弹窗 & 宽屏对照校对弹窗（支持单份与多份下按目标报告独立打开）
   const [previewVisible, setPreviewVisible] = useState(false)
@@ -357,6 +376,10 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
     setMultiReasoningContent(rec?.reasoning_content || '')
     setMultiInterpretationModel(rec?.interpretation_model || '')
     setMultiInterpretationUpdatedAt(rec?.interpretation_updated_at || null)
+    setMultiComparisonJson(rec?.comparison_json || '')
+    setMultiComparisonReasoning(rec?.comparison_reasoning || '')
+    setMultiComparisonModel(rec?.comparison_model || '')
+    setMultiComparisonUpdatedAt(rec?.comparison_updated_at || null)
   }, [])
 
   const applyMatchedMultiRecord = useCallback(
@@ -582,7 +605,16 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
         stopStreamCleanupRef.current()
         stopStreamCleanupRef.current = null
       }
+      if (activeComparisonRequestRef.current) {
+        aiService.abortStreamChat(activeComparisonRequestRef.current).catch(() => {})
+        activeComparisonRequestRef.current = null
+      }
+      if (stopComparisonCleanupRef.current) {
+        stopComparisonCleanupRef.current()
+        stopComparisonCleanupRef.current = null
+      }
       setIsGenerating(false)
+      setIsGeneratingComparison(false)
       setIsRecognizing(false)
       setRecognizingIndex(null)
       setRecognizingReportId(null)
@@ -598,8 +630,8 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
   }, [visible, patientIdStr, initialReportId, initialReportIdsKey, initialMode])
 
   const handleModeChange = async (nextMode: 'single' | 'multi') => {
-    if (isRecognizing || isGenerating) {
-      message.warning('当前正在识别或生成解读，请完成后再切换模式')
+    if (isRecognizing || isAnyGenerating) {
+      message.warning('当前正在识别或生成分析，请完成后再切换模式')
       return
     }
     if (nextMode === mode) return
@@ -624,8 +656,8 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
   }
 
   const handleSelectReport = async (report: MedicalReport) => {
-    if (isRecognizing || isGenerating) {
-      message.warning('当前正在识别或生成解读，请完成后再切换报告')
+    if (isRecognizing || isAnyGenerating) {
+      message.warning('当前正在识别或生成分析，请完成后再切换报告')
       return
     }
     const nextId = getReportKey(report)
@@ -635,8 +667,8 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
   }
 
   const handleToggleMultiReport = async (report: MedicalReport) => {
-    if (isRecognizing || isGenerating) {
-      message.warning('当前正在识别或生成解读，请完成后再调整勾选')
+    if (isRecognizing || isAnyGenerating) {
+      message.warning('当前正在识别或生成分析，请完成后再调整勾选')
       return
     }
     const repId = getReportKey(report)
@@ -661,7 +693,7 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
   }
 
   const handleSelectAllMultiReports = async () => {
-    if (isRecognizing || isGenerating) return
+    if (isRecognizing || isAnyGenerating) return
     const eligible = reports.filter((r) => resolveAttachmentUrls(r).length > 0)
     const nextIds = eligible.map((r) => getReportKey(r)).filter(Boolean)
     setMultiSelectedIds(nextIds)
@@ -670,14 +702,14 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
   }
 
   const handleClearMultiSelection = () => {
-    if (isRecognizing || isGenerating) return
+    if (isRecognizing || isAnyGenerating) return
     setMultiSelectedIds([])
     applyMatchedMultiRecord([], multiHistoryList)
   }
 
   const handleSelectMultiHistory = async (record: ReportMultiInterpretation) => {
-    if (isRecognizing || isGenerating) {
-      message.warning('当前正在识别或生成解读，请完成后再切换历史记录')
+    if (isRecognizing || isAnyGenerating) {
+      message.warning('当前正在识别或生成分析，请完成后再切换历史记录')
       return
     }
     const parsedIds = parseReportIdsJson(record.report_ids_json)
@@ -692,7 +724,7 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
   }
 
   const handleDeleteMultiHistory = async (record: ReportMultiInterpretation) => {
-    if (isRecognizing || isGenerating) return
+    if (isRecognizing || isAnyGenerating) return
     try {
       await aiService.deleteMultiReportInterpretation(record.id)
       const nextList = await refreshMultiHistory()
@@ -1140,6 +1172,60 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
     ]
   )
 
+  // 多份联合模式独立保存医生指标对比缓存（不影响微信客户版解读）
+  const persistMultiComparison = useCallback(
+    async (
+      comparisonJsonToSave: string,
+      opts?: {
+        reasoning?: string
+        model?: string
+        updatedAt?: string
+        silent?: boolean
+      }
+    ): Promise<boolean> => {
+      if (!patientIdStr || multiSelectedReports.length < 2) return false
+      const orderedIds = multiSelectedReports.map((r) => getReportKey(r)).filter(Boolean)
+      if (orderedIds.length < 2) return false
+
+      try {
+        const now = opts?.updatedAt || new Date().toISOString()
+        const snapshots: MultiReportSnapshotItem[] = multiSelectedReports.map((r) => ({
+          report_id: getReportKey(r),
+          report_name: r.reportName || r.alias || '体检报告',
+          report_time: r.reportTime || r.uploadTime || null,
+          medical_org: r.medicalOrg || null,
+        }))
+        const saved = await aiService.saveMultiReportInterpretation({
+          patient_id: patientIdStr,
+          report_ids: orderedIds,
+          reports_snapshot_json: JSON.stringify(snapshots),
+          title: buildMultiReportTitle(multiSelectedReports),
+          comparison_json: comparisonJsonToSave,
+          comparison_reasoning:
+            opts?.reasoning !== undefined ? opts.reasoning : multiComparisonReasoning,
+          comparison_model: opts?.model || multiComparisonModel || DEFAULT_MODEL,
+          comparison_updated_at: now,
+        })
+        setMultiComparisonUpdatedAt(saved.comparison_updated_at || now)
+        await refreshMultiHistory()
+        if (!opts?.silent) {
+          message.success('医生指标对比表已缓存至本地数据库')
+        }
+        return true
+      } catch (err: unknown) {
+        message.error(`保存指标对比缓存失败: ${err instanceof Error ? err.message : String(err)}`)
+        return false
+      }
+    },
+    [
+      patientIdStr,
+      multiSelectedReports,
+      multiComparisonReasoning,
+      multiComparisonModel,
+      refreshMultiHistory,
+    ]
+  )
+
   const openInterpretVerifyModal = () => {
     if (autoSaveTimerRef.current) {
       clearTimeout(autoSaveTimerRef.current)
@@ -1391,6 +1477,156 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
     })
   }
 
+  // 多份联合模式独立生成「医生指标对比」结构化表格（仅在多份模式下触发，独立缓存）
+  const handleGenerateMultiComparison = async () => {
+    if (!patientIdStr) return
+    if (multiSelectedReports.length < 2) {
+      message.warning('请至少勾选 2 份同一客户的体检报告进行指标对比')
+      return
+    }
+    const readyItems: MultiReportInterpretationItem[] = multiReportEntries
+      .filter((entry) => entry.ocrText.length > 0)
+      .map((entry) => ({ report: entry.report, ocrText: entry.ocrText }))
+
+    if (readyItems.length < 2) {
+      message.warning('至少需要 2 份已识别正文的报告才能生成指标对比，请先完成 OCR 识别')
+      return
+    }
+
+    const keyReady = await aiService.getApiKeyStatus()
+    setIsApiKeyConfigured(keyReady)
+    if (!keyReady) {
+      message.warning('请先在“系统设置”中配置有效的 DeepSeek API Key')
+      return
+    }
+
+    const config = await aiService.getAIConfig()
+    const currentModel = config.model || DEFAULT_MODEL
+    const requestId = `multi_report_compare_${patientIdStr}_${Date.now()}`
+    const prevCachedJson = multiComparisonJson
+
+    activeComparisonRequestRef.current = requestId
+    setIsGeneratingComparison(true)
+    setMultiComparisonReasoning('')
+    setMultiComparisonModel(currentModel)
+
+    let contentAcc = ''
+    let reasoningAcc = ''
+    let rafId: number | null = null
+
+    const flushReasoning = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId)
+        rafId = null
+      }
+      setMultiComparisonReasoning(reasoningAcc)
+    }
+
+    const scheduleReasoning = () => {
+      if (rafId !== null) return
+      rafId = requestAnimationFrame(() => {
+        rafId = null
+        if (activeComparisonRequestRef.current === requestId) {
+          setMultiComparisonReasoning(reasoningAcc)
+        }
+      })
+    }
+
+    try {
+      const cleanup = await aiService.startStreamChat(
+        {
+          requestId,
+          sessionId: `multi_compare_${patientIdStr}`,
+          messages: buildMultiReportComparisonMessages({
+            patient,
+            customer,
+            reports: readyItems,
+          }),
+          temperature: 0.1,
+          thinking: { type: 'enabled' },
+        },
+        (chunk) => {
+          if (activeComparisonRequestRef.current !== requestId) return
+
+          if (chunk.delta_reasoning) {
+            reasoningAcc += chunk.delta_reasoning
+            if (!chunk.done && !chunk.error) {
+              scheduleReasoning()
+            }
+          }
+          if (chunk.delta_content) {
+            contentAcc += chunk.delta_content
+          }
+
+          if (chunk.error) {
+            flushReasoning()
+            setIsGeneratingComparison(false)
+            activeComparisonRequestRef.current = null
+            stopComparisonCleanupRef.current = null
+            if (!chunk.error.includes('已中止')) {
+              message.error(`指标对比生成失败: ${chunk.error}`)
+            } else {
+              message.info('已停止生成指标对比表')
+            }
+            return
+          }
+
+          if (chunk.done) {
+            flushReasoning()
+            setIsGeneratingComparison(false)
+            activeComparisonRequestRef.current = null
+            stopComparisonCleanupRef.current = null
+
+            const finalRaw = contentAcc.trim()
+            if (!finalRaw) {
+              setMultiComparisonJson(prevCachedJson)
+              message.warning('模型未返回指标对比结果，请重试')
+              return
+            }
+
+            const parsed = parseMultiReportComparisonJson(
+              finalRaw,
+              readyItems.map((i) => i.report)
+            )
+            if (parsed.ok) {
+              const normalizedJson = JSON.stringify(parsed.data)
+              setMultiComparisonJson(normalizedJson)
+              persistMultiComparison(normalizedJson, {
+                reasoning: reasoningAcc.trim(),
+                model: currentModel,
+                silent: true,
+              }).then(() => message.success('医生指标对比表生成完成，已缓存至本地'))
+            } else {
+              // 解析失败时不覆盖已有本地缓存，但在界面展示原始错误和重试按钮
+              setMultiComparisonJson(finalRaw)
+              message.warning(`指标对比表解析失败，可点击重试：${parsed.error}`)
+            }
+          }
+        }
+      )
+      stopComparisonCleanupRef.current = cleanup
+    } catch (err: unknown) {
+      if (rafId !== null) cancelAnimationFrame(rafId)
+      setIsGeneratingComparison(false)
+      activeComparisonRequestRef.current = null
+      message.error(`发起指标对比请求失败: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  const handleStopComparison = async () => {
+    const reqId = activeComparisonRequestRef.current
+    if (reqId) {
+      await aiService.abortStreamChat(reqId).catch(() => {})
+    }
+    if (stopComparisonCleanupRef.current) {
+      stopComparisonCleanupRef.current()
+      stopComparisonCleanupRef.current = null
+    }
+    activeComparisonRequestRef.current = null
+    setIsGeneratingComparison(false)
+    message.info('已停止生成指标对比表')
+  }
+
   const handleStopGeneration = async () => {
     const reqId = activeStreamRequestRef.current
     if (reqId) {
@@ -1467,10 +1703,10 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
           </Space>
         }
         placement="right"
-        width="min(1180px, 95vw)"
+        width={mode === 'multi' && multiRightTab === 'comparison' ? 'min(1320px, 96vw)' : 'min(1180px, 95vw)'}
         open={visible}
         onClose={onClose}
-        maskClosable={!isRecognizing && !isGenerating}
+        maskClosable={!isRecognizing && !isAnyGenerating}
         extra={
           <Space>
             {mode === 'single' && selectedReport && (
@@ -1486,7 +1722,7 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
             <Button
               size="small"
               icon={<ReloadOutlined spin={loadingReports} />}
-              disabled={isRecognizing || isGenerating}
+              disabled={isRecognizing || isAnyGenerating}
               onClick={() => fetchReportsAndInit(true)}
             >
               刷新列表
@@ -1528,7 +1764,10 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: '268px minmax(350px, 1fr) minmax(380px, 1.15fr)',
+              gridTemplateColumns:
+                mode === 'multi' && multiRightTab === 'comparison'
+                  ? '250px minmax(310px, 0.85fr) minmax(480px, 1.55fr)'
+                  : '268px minmax(350px, 1fr) minmax(380px, 1.15fr)',
               gap: 16,
               flex: 1,
               minHeight: 0,
@@ -1561,7 +1800,7 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
                   block
                   size="small"
                   value={mode}
-                  disabled={isRecognizing || isGenerating}
+                  disabled={isRecognizing || isAnyGenerating}
                   onChange={(val) => handleModeChange(val as 'single' | 'multi')}
                   options={[
                     { label: '单份解读', value: 'single' },
@@ -1594,7 +1833,7 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
                         type="link"
                         size="small"
                         style={{ padding: '0 2px', height: 20, fontSize: 12 }}
-                        disabled={isRecognizing || isGenerating}
+                        disabled={isRecognizing || isAnyGenerating}
                         onClick={handleSelectAllMultiReports}
                       >
                         全选
@@ -1603,7 +1842,7 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
                         type="link"
                         size="small"
                         style={{ padding: '0 2px', height: 20, fontSize: 12 }}
-                        disabled={isRecognizing || isGenerating || multiSelectedIds.length === 0}
+                        disabled={isRecognizing || isAnyGenerating || multiSelectedIds.length === 0}
                         onClick={handleClearMultiSelection}
                       >
                         清空
@@ -1639,7 +1878,7 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
                           marginBottom: 8,
                           borderRadius: 8,
                           cursor:
-                            isRecognizing || isGenerating || disabledInMulti
+                            isRecognizing || isAnyGenerating || disabledInMulti
                               ? 'not-allowed'
                               : 'pointer',
                           opacity: disabledInMulti ? 0.55 : 1,
@@ -1662,7 +1901,7 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
                           {mode === 'multi' && (
                             <Checkbox
                               checked={isMultiChecked}
-                              disabled={isRecognizing || isGenerating || disabledInMulti}
+                              disabled={isRecognizing || isAnyGenerating || disabledInMulti}
                               onClick={(e) => e.stopPropagation()}
                               onChange={() => handleToggleMultiReport(item)}
                               style={{ marginTop: 2 }}
@@ -1756,7 +1995,7 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
                             style={{
                               padding: '6px 8px',
                               borderRadius: 6,
-                              cursor: isRecognizing || isGenerating ? 'not-allowed' : 'pointer',
+                              cursor: isRecognizing || isAnyGenerating ? 'not-allowed' : 'pointer',
                               background: isActive ? '#f9f0ff' : '#fafafa',
                               border: isActive ? '1px solid #d3adf7' : '1px solid #f0f0f0',
                               display: 'flex',
@@ -1773,15 +2012,37 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
                               >
                                 {rec.title || `联合解读（${count}份）`}
                               </Text>
-                              {rec.interpretation_updated_at && (
-                                <Text type="secondary" style={{ fontSize: 11 }}>
-                                  {new Date(rec.interpretation_updated_at).toLocaleString()}
-                                </Text>
-                              )}
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: 4,
+                                  flexWrap: 'wrap',
+                                  marginTop: 2,
+                                }}
+                              >
+                                {rec.interpretation_text?.trim() && (
+                                  <Tag color="green" style={{ margin: 0, fontSize: 10, lineHeight: '15px', padding: '0 4px' }}>
+                                    解读
+                                  </Tag>
+                                )}
+                                {rec.comparison_json?.trim() && (
+                                  <Tag color="blue" style={{ margin: 0, fontSize: 10, lineHeight: '15px', padding: '0 4px' }}>
+                                    对比表
+                                  </Tag>
+                                )}
+                                {(rec.interpretation_updated_at || rec.comparison_updated_at) && (
+                                  <Text type="secondary" style={{ fontSize: 10 }}>
+                                    {new Date(
+                                      rec.interpretation_updated_at || rec.comparison_updated_at!
+                                    ).toLocaleString()}
+                                  </Text>
+                                )}
+                              </div>
                             </div>
                             <Popconfirm
-                              title="确定删除这条联合解读记录？"
-                              description="仅删除本地联合解读文本，不影响各份报告的 OCR 识别缓存。"
+                              title="确定删除这条联合记录？"
+                              description="仅删除本地联合解读与指标对比缓存，不影响各份报告的 OCR 识别缓存。"
                               okText="删除"
                               cancelText="取消"
                               okButtonProps={{ danger: true }}
@@ -1796,7 +2057,7 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
                                 size="small"
                                 danger
                                 icon={<DeleteOutlined />}
-                                disabled={isRecognizing || isGenerating}
+                                disabled={isRecognizing || isAnyGenerating}
                                 onClick={(e) => e.stopPropagation()}
                                 style={{ flexShrink: 0 }}
                               />
@@ -2314,7 +2575,7 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
                                     style={{ padding: '0 4px', height: 20, fontSize: 12 }}
                                     disabled={
                                       isRecognizing ||
-                                      isGenerating ||
+                                      isAnyGenerating ||
                                       (entry.totalAtts === 0 && !entry.ocrText)
                                     }
                                     onClick={() => openVerifyModal(0, entry.report)}
@@ -2354,7 +2615,7 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
                               <Button
                                 type={multiOcrStats.readyReportCount < 2 ? 'primary' : 'default'}
                                 icon={<ScanOutlined />}
-                                disabled={isGenerating}
+                                disabled={isAnyGenerating}
                                 onClick={() => runMultiOcrSequence('pending_or_failed')}
                               >
                                 一键识别待处理附件 (
@@ -2366,7 +2627,7 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
                                 type="primary"
                                 danger
                                 icon={<RedoOutlined />}
-                                disabled={isGenerating}
+                                disabled={isAnyGenerating}
                                 onClick={() => runMultiOcrSequence('failed_only')}
                               >
                                 仅重试失败附件 ({multiOcrStats.failedAtts})
@@ -2451,9 +2712,13 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
                             disabled={
                               multiSelectedReports.length < 2 ||
                               multiOcrStats.readyReportCount < 2 ||
-                              isRecognizing
+                              isRecognizing ||
+                              isGeneratingComparison
                             }
-                            onClick={handleGenerateMultiInterpretation}
+                            onClick={() => {
+                              setMultiRightTab('interpretation')
+                              handleGenerateMultiInterpretation()
+                            }}
                           >
                             {multiInterpretationText.trim()
                               ? '重新生成联合解读'
@@ -2471,7 +2736,7 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
               )}
             </div>
 
-            {/* 右栏：深度思考过程 + 文本域修改 + 一键复制微信文本 */}
+            {/* 右栏：单份仅展示微信解读；多份模式支持「微信客户解读」与「医生指标对比」独立 Tab 切换 */}
             <div
               style={{
                 border: '1px solid #f0f0f0',
@@ -2484,128 +2749,202 @@ export const ReportAnalysisDrawer: React.FC<ReportAnalysisDrawerProps> = ({
                 minHeight: 0,
               }}
             >
-              <div
-                style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  flexWrap: 'wrap',
-                  gap: 8,
-                }}
-              >
-                <div>
-                  <Text strong style={{ fontSize: 14 }}>
-                    {mode === 'multi'
-                      ? '多份联合解读编辑（微信群发送版）'
-                      : '解读报告编辑（微信群发送版）'}
+              {mode === 'multi' && (
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: 8,
+                    paddingBottom: 8,
+                    borderBottom: '1px solid #f0f0f0',
+                  }}
+                >
+                  <Segmented
+                    value={multiRightTab}
+                    onChange={(val) => setMultiRightTab(val as 'interpretation' | 'comparison')}
+                    options={[
+                      {
+                        value: 'interpretation',
+                        label: (
+                          <Space size={6}>
+                            <MessageOutlined />
+                            <span>微信客户解读</span>
+                            {multiInterpretationText.trim() && (
+                              <Tag color="green" style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px' }}>
+                                已缓存
+                              </Tag>
+                            )}
+                          </Space>
+                        ),
+                      },
+                      {
+                        value: 'comparison',
+                        label: (
+                          <Space size={6}>
+                            <TableOutlined />
+                            <span>医生指标对比</span>
+                            {multiComparisonJson.trim() && (
+                              <Tag color="blue" style={{ margin: 0, fontSize: 10, lineHeight: '16px', padding: '0 4px' }}>
+                                已缓存
+                              </Tag>
+                            )}
+                          </Space>
+                        ),
+                      },
+                    ]}
+                  />
+                  <Text type="secondary" style={{ fontSize: 11 }}>
+                    两个视图独立生成与缓存，互不覆盖
                   </Text>
-                  <div style={{ fontSize: 12, color: '#64748b' }}>
-                    {isGenerating
-                      ? mode === 'multi'
-                        ? '正在跨多份报告深度思考推演并生成纯文本联合解读...'
-                        : '正在启用深度思考推演并生成纯文本解读...'
-                      : activeInterpretationUpdatedAt
-                        ? `本地已保存 · 更新于 ${new Date(activeInterpretationUpdatedAt).toLocaleString()}`
-                        : '生成后可直接在此修改换行，确认无误后一键复制发微信'}
-                  </div>
                 </div>
-                <Space>
-                  <Button
-                    icon={<SplitCellsOutlined />}
-                    disabled={isGenerating || !activeInterpretationText.trim()}
-                    onClick={openInterpretVerifyModal}
-                  >
-                    对照原件审改
-                  </Button>
-                  <Button
-                    icon={<SaveOutlined />}
-                    loading={savingRecord}
-                    disabled={
-                      isGenerating ||
-                      !activeInterpretationDirty ||
-                      (mode === 'multi' && multiSelectedReports.length < 2)
-                    }
-                    onClick={() =>
-                      mode === 'multi'
-                        ? persistMultiInterpretation(multiInterpretationText)
-                        : persistInterpretation(interpretationText)
-                    }
-                  >
-                    保存修改
-                  </Button>
-                  <Button
-                    type="primary"
-                    icon={<CopyOutlined />}
-                    disabled={isGenerating || !activeInterpretationText.trim()}
-                    onClick={handleCopyForWeChat}
-                  >
-                    一键复制微信文本
-                  </Button>
-                </Space>
-              </div>
-
-              {(activeReasoningContent || isGenerating) && (
-                <Collapse
-                  size="small"
-                  defaultActiveKey={isGenerating ? ['reasoning'] : []}
-                  items={[
-                    {
-                      key: 'reasoning',
-                      label: (
-                        <Space>
-                          <BulbOutlined style={{ color: '#2f54eb' }} />
-                          <span>
-                            {isGenerating && !activeInterpretationText
-                              ? mode === 'multi'
-                                ? 'AI 正在跨多份报告深度对比分析中...'
-                                : 'AI 正在深度思考分析指标中...'
-                              : '深度思考推理过程'}
-                          </span>
-                          {activeInterpretationModel && (
-                            <Tag color="purple" style={{ margin: 0, fontSize: 11 }}>
-                              {activeInterpretationModel}
-                            </Tag>
-                          )}
-                        </Space>
-                      ),
-                      children: (
-                        <div
-                          style={{
-                            maxHeight: 150,
-                            overflowY: 'auto',
-                            whiteSpace: 'pre-wrap',
-                            fontSize: 12,
-                            lineHeight: 1.6,
-                            color: '#475569',
-                          }}
-                        >
-                          {activeReasoningContent || '正在进行临床推理...'}
-                        </div>
-                      ),
-                    },
-                  ]}
-                />
               )}
 
-              <TextArea
-                value={activeInterpretationText}
-                onChange={(e) => handleInterpretationChange(e.target.value)}
-                readOnly={isGenerating}
-                placeholder={
-                  mode === 'multi'
-                    ? '生成后的多份体检报告联合解读将呈现在这里（支持直接修改与换行排版），末尾不会附带多余提示语。确认后点击右上角“一键复制微信文本”即可直接发群。'
-                    : '生成后的体检报告解读将呈现在这里（支持直接修改与换行排版），末尾不会附带多余提示语。确认后点击右上角“一键复制微信文本”即可直接发群。'
-                }
-                style={{
-                  flex: 1,
-                  minHeight: 320,
-                  resize: 'none',
-                  fontSize: 14,
-                  lineHeight: 1.75,
-                  padding: '12px 14px',
-                  background: isGenerating ? '#fafafa' : '#fff',
-                }}
-              />
+              {mode === 'multi' && multiRightTab === 'comparison' ? (
+                <MultiReportComparisonView
+                  reports={multiSelectedReports}
+                  readyReportCount={multiOcrStats.readyReportCount}
+                  comparisonJson={multiComparisonJson}
+                  reasoningContent={multiComparisonReasoning}
+                  modelName={multiComparisonModel}
+                  updatedAt={multiComparisonUpdatedAt}
+                  isGenerating={isGeneratingComparison}
+                  disabledGenerate={
+                    multiSelectedReports.length < 2 ||
+                    multiOcrStats.readyReportCount < 2 ||
+                    isRecognizing ||
+                    isGenerating
+                  }
+                  onGenerate={handleGenerateMultiComparison}
+                  onStop={handleStopComparison}
+                />
+              ) : (
+                <>
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: 8,
+                    }}
+                  >
+                    <div>
+                      <Text strong style={{ fontSize: 14 }}>
+                        {mode === 'multi'
+                          ? '多份联合解读编辑（微信群发送版）'
+                          : '解读报告编辑（微信群发送版）'}
+                      </Text>
+                      <div style={{ fontSize: 12, color: '#64748b' }}>
+                        {isGenerating
+                          ? mode === 'multi'
+                            ? '正在跨多份报告深度思考推演并生成纯文本联合解读...'
+                            : '正在启用深度思考推演并生成纯文本解读...'
+                          : activeInterpretationUpdatedAt
+                            ? `本地已保存 · 更新于 ${new Date(activeInterpretationUpdatedAt).toLocaleString()}`
+                            : '生成后可直接在此修改换行，确认无误后一键复制发微信'}
+                      </div>
+                    </div>
+                    <Space>
+                      <Button
+                        icon={<SplitCellsOutlined />}
+                        disabled={isGenerating || !activeInterpretationText.trim()}
+                        onClick={openInterpretVerifyModal}
+                      >
+                        对照原件审改
+                      </Button>
+                      <Button
+                        icon={<SaveOutlined />}
+                        loading={savingRecord}
+                        disabled={
+                          isGenerating ||
+                          !activeInterpretationDirty ||
+                          (mode === 'multi' && multiSelectedReports.length < 2)
+                        }
+                        onClick={() =>
+                          mode === 'multi'
+                            ? persistMultiInterpretation(multiInterpretationText)
+                            : persistInterpretation(interpretationText)
+                        }
+                      >
+                        保存修改
+                      </Button>
+                      <Button
+                        type="primary"
+                        icon={<CopyOutlined />}
+                        disabled={isGenerating || !activeInterpretationText.trim()}
+                        onClick={handleCopyForWeChat}
+                      >
+                        一键复制微信文本
+                      </Button>
+                    </Space>
+                  </div>
+
+                  {(activeReasoningContent || isGenerating) && (
+                    <Collapse
+                      size="small"
+                      defaultActiveKey={isGenerating ? ['reasoning'] : []}
+                      items={[
+                        {
+                          key: 'reasoning',
+                          label: (
+                            <Space>
+                              <BulbOutlined style={{ color: '#2f54eb' }} />
+                              <span>
+                                {isGenerating && !activeInterpretationText
+                                  ? mode === 'multi'
+                                    ? 'AI 正在跨多份报告深度对比分析中...'
+                                    : 'AI 正在深度思考分析指标中...'
+                                  : '深度思考推理过程'}
+                              </span>
+                              {activeInterpretationModel && (
+                                <Tag color="purple" style={{ margin: 0, fontSize: 11 }}>
+                                  {activeInterpretationModel}
+                                </Tag>
+                              )}
+                            </Space>
+                          ),
+                          children: (
+                            <div
+                              style={{
+                                maxHeight: 150,
+                                overflowY: 'auto',
+                                whiteSpace: 'pre-wrap',
+                                fontSize: 12,
+                                lineHeight: 1.6,
+                                color: '#475569',
+                              }}
+                            >
+                              {activeReasoningContent || '正在进行临床推理...'}
+                            </div>
+                          ),
+                        },
+                      ]}
+                    />
+                  )}
+
+                  <TextArea
+                    value={activeInterpretationText}
+                    onChange={(e) => handleInterpretationChange(e.target.value)}
+                    readOnly={isGenerating}
+                    placeholder={
+                      mode === 'multi'
+                        ? '生成后的多份体检报告联合解读将呈现在这里（支持直接修改与换行排版），末尾不会附带多余提示语。确认后点击右上角“一键复制微信文本”即可直接发群。'
+                        : '生成后的体检报告解读将呈现在这里（支持直接修改与换行排版），末尾不会附带多余提示语。确认后点击右上角“一键复制微信文本”即可直接发群。'
+                    }
+                    style={{
+                      flex: 1,
+                      minHeight: 320,
+                      resize: 'none',
+                      fontSize: 14,
+                      lineHeight: 1.75,
+                      padding: '12px 14px',
+                      background: isGenerating ? '#fafafa' : '#fff',
+                    }}
+                  />
+                </>
+              )}
             </div>
           </div>
         )}

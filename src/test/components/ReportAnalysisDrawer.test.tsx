@@ -582,4 +582,151 @@ describe('ReportAnalysisDrawer：识别、局部重试、原件查看与深度�
       expect(screen.getByText('勾选报告数量或内容较多，解读耗时可能偏长')).toBeInTheDocument()
     })
   })
+
+  it('仅在多份模式下展示「医生指标对比」独立 Tab，支持独立触发、默认折叠稳定项并独立缓存', async () => {
+    const rep2024: MedicalReport = {
+      reportId: 'rep-2024',
+      reportName: '2024年度体检',
+      medicalOrg: '美年大健康',
+      reportTime: '2024-10-12',
+      fileUrls: ['https://example.com/2024.jpg'],
+    }
+    const rep2025: MedicalReport = {
+      reportId: 'rep-2025',
+      reportName: '2025年度体检',
+      medicalOrg: '瑞慈体检',
+      reportTime: '2025-11-18',
+      fileUrls: ['https://example.com/2025.jpg'],
+    }
+
+    aiMocks.reconcileReportAttachments.mockImplementation(async (repId: string) => ({
+      record: {
+        report_id: repId,
+        patient_id: 'cust-1',
+        ocr_combined_text:
+          repId === 'rep-2024'
+            ? '低密度脂蛋白胆固醇 3.45 mmol/L ↑；ALT 21 U/L'
+            : 'LDL-C 4.12 mmol/L ↑；ALT 23 U/L',
+        ocr_status: 'completed',
+        created_at: '2026-12-01T00:00:00Z',
+        updated_at: '2026-12-01T00:00:00Z',
+      },
+      attachments: [
+        {
+          ...makeAttachment(0, 'completed', repId === 'rep-2024' ? 'LDL 3.45' : 'LDL 4.12'),
+          report_id: repId,
+        },
+      ],
+    }))
+
+    const comparisonPayload = JSON.stringify({
+      summary: 'LDL-C 连续两年升高，建议强化血脂干预。',
+      comparisonMode: 'longitudinal',
+      columns: [
+        { key: 'r1', label: '2024-10-12', subLabel: '美年大健康' },
+        { key: 'r2', label: '2025-11-18', subLabel: '瑞慈体检' },
+      ],
+      indicatorRows: [
+        {
+          category: '血脂代谢',
+          indicator: '低密度脂蛋白胆固醇 (LDL-C)',
+          unit: 'mmol/L',
+          referenceRange: '<3.37',
+          values: { r1: '3.45 ↑', r2: '4.12 ↑' },
+          trend: 'worsened',
+          trendLabel: '持续升高 (+0.67)',
+          isAbnormal: true,
+          note: '连续两年超标',
+        },
+      ],
+      stableIndicatorRows: [
+        {
+          category: '肝功能',
+          indicator: '谷丙转氨酶 (ALT)',
+          unit: 'U/L',
+          referenceRange: '7-40',
+          values: { r1: '21', r2: '23' },
+          trend: 'stable',
+          trendLabel: '持续正常',
+          isAbnormal: false,
+        },
+      ],
+      findingRows: [],
+      dataWarnings: [],
+    })
+
+    aiMocks.startStreamChat.mockImplementation(
+      async (_params: any, onChunk: (payload: StreamChunkPayload) => void) => {
+        onChunk({
+          request_id: _params.requestId,
+          delta_reasoning: '归并 LDL-C 与低密度脂蛋白胆固醇...',
+          done: false,
+        })
+        onChunk({
+          request_id: _params.requestId,
+          delta_content: comparisonPayload,
+          done: false,
+        })
+        onChunk({ request_id: _params.requestId, done: true })
+        return () => {}
+      }
+    )
+
+    // 先验证单份模式不显示「医生指标对比」Tab
+    const { rerender } = render(
+      <ReportAnalysisDrawer
+        visible={true}
+        onClose={vi.fn()}
+        customer={{ id: 'cust-1', customerName: '张伟', mobile: '13900000000' }}
+        reports={[rep2024, rep2025]}
+        initialReportId="rep-2024"
+      />
+    )
+    await waitFor(() => {
+      expect(screen.getByText('解读报告编辑（微信群发送版）')).toBeInTheDocument()
+    })
+    expect(screen.queryByText('医生指标对比')).not.toBeInTheDocument()
+
+    // 切换到多份联合模式
+    rerender(
+      <ReportAnalysisDrawer
+        visible={true}
+        onClose={vi.fn()}
+        customer={{ id: 'cust-1', customerName: '张伟', mobile: '13900000000' }}
+        reports={[rep2024, rep2025]}
+        initialReportIds={['rep-2024', 'rep-2025']}
+        initialMode="multi"
+      />
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('医生指标对比')).toBeInTheDocument()
+    })
+
+    // 点击切换到独立「医生指标对比」Tab 并触发生成
+    fireEvent.click(screen.getByText('医生指标对比'))
+
+    await waitFor(() => {
+      expect(screen.getAllByText('生成指标对比表').length).toBeGreaterThan(0)
+    })
+
+    fireEvent.click(screen.getAllByText('生成指标对比表')[0])
+
+    await waitFor(() => {
+      expect(screen.getByText('低密度脂蛋白胆固醇 (LDL-C)')).toBeInTheDocument()
+      expect(screen.getByText('持续升高 (+0.67)')).toBeInTheDocument()
+      expect(screen.getByText(/保持正常或稳定的核心指标（共 1 项，默认折叠）/)).toBeInTheDocument()
+    })
+
+    // 验证独立保存 comparison_json，不传入/覆盖 interpretation_text
+    expect(aiMocks.saveMultiReportInterpretation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        patient_id: 'cust-1',
+        report_ids: ['rep-2024', 'rep-2025'],
+        comparison_json: expect.stringContaining('低密度脂蛋白胆固醇 (LDL-C)'),
+      })
+    )
+    const savedPayload = aiMocks.saveMultiReportInterpretation.mock.calls[0][0]
+    expect(savedPayload.interpretation_text).toBeUndefined()
+  })
 })

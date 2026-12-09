@@ -135,6 +135,10 @@ pub struct ReportMultiInterpretation {
     pub reasoning_content: Option<String>,
     pub interpretation_model: Option<String>,
     pub interpretation_updated_at: Option<String>,
+    pub comparison_json: Option<String>,
+    pub comparison_reasoning: Option<String>,
+    pub comparison_model: Option<String>,
+    pub comparison_updated_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -143,11 +147,26 @@ pub struct ReportMultiInterpretation {
 pub struct SaveReportMultiInterpretationInput {
     pub patient_id: String,
     pub report_ids: Vec<String>,
+    #[serde(default)]
     pub reports_snapshot_json: Option<String>,
+    #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
     pub custom_prompt: Option<String>,
+    #[serde(default)]
     pub interpretation_text: Option<String>,
+    #[serde(default)]
     pub reasoning_content: Option<String>,
+    #[serde(default)]
     pub interpretation_model: Option<String>,
+    #[serde(default)]
     pub interpretation_updated_at: Option<String>,
+    #[serde(default)]
+    pub comparison_json: Option<String>,
+    #[serde(default)]
+    pub comparison_reasoning: Option<String>,
+    #[serde(default)]
+    pub comparison_model: Option<String>,
+    #[serde(default)]
+    pub comparison_updated_at: Option<String>,
 }
